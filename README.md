@@ -16,22 +16,26 @@ construction walks over time:
 
 ```
 python3 -m venv venv
-./venv/bin/pip install numpy
+./venv/bin/pip install -r requirements.txt
 ./venv/bin/python exp_persistent_world.py
+./venv/bin/python -m pytest -v
 ```
 
-Runs end to end in under a minute. `run1.log` is the recorded output of the
-verified run (2026-11-30, Python 3.13, NumPy 2.5.5).
+Runs end to end in a few minutes. `run1.log` is the recorded output of the
+verified regenerated run (2026-11-30, after the code-review fixes,
+Python 3.13, NumPy 2.5.5).
 
-## Headline results (measured, see RESULTS.md for full detail)
+## Headline results (measured, regenerated after review fixes; see RESULTS.md)
 
-- Skeleton alignment roughly halves marker error: 16.0 cm raw, 7.2 cm aligned,
-  level of detection about 14.4 cm.
+- Skeleton alignment model roughly halves marker error: 17.2 cm raw,
+  7.2 cm aligned (stated synthetic residual model, not a fitted alignment),
+  level of detection about 14.3 cm. Inter-walk repeatability, Bessel-corrected
+  over 500 trials, is 17.2 cm.
 - Buffered + grazing-gated carving cut false contradiction of a real 15 cm
-  partition from 3.5% to 0.0%, at the cost of weaker carving of genuinely
-  removed elements (32.0% vs 42.2% negative evidence).
-- 43.2% of injected hallucinated voxels were carved by real rays; the
-  remaining fringe motivates primitive-level pruning.
-- Presence classification: 9/10, with zero false "absent" errors on occluded
-  elements. The one failure (a thick column) produced the surface-shell
-  scoring rule in RESULTS.md.
+  partition from 49.4% (naive) to 0.0%, with removed-element negative
+  evidence 84.8% vs 91.9% naive.
+- 82.5% of injected hallucinated voxels (1,170 of 1,418 actually injected;
+  1,560 geometric, 142 excluded as already measured) were carved by real
+  rays; the remaining fringe motivates primitive-level pruning.
+- Presence classification: 10/10, with zero false "absent" errors on occluded
+  elements, under surface-shell scoring.
