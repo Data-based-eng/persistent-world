@@ -21,18 +21,20 @@ python3 -m venv venv
 ./venv/bin/python -m pytest -v
 ```
 
-Runs end to end in a few minutes. `run1.log` is the recorded output of the
-verified regenerated run (2026-11-30, after the code-review fixes,
-Python 3.13, NumPy 2.5.5).
+Requires Python 3.13 (the version the verified results were produced
+on; dependencies are pinned in requirements.txt). Runs end to end in
+about 10 seconds on a MacBook Pro. `run1.log` is the recorded output
+of the verified regenerated run (2026-12-01, after the code-review
+fixes and the full code audit fixes, Python 3.13, NumPy 2.5.5).
 
-## Headline results (measured, regenerated after review fixes; see RESULTS.md)
+## Headline results (measured, regenerated after review and audit fixes; see RESULTS.md)
 
 - Skeleton alignment model roughly halves marker error: 17.2 cm raw,
   7.2 cm aligned (stated synthetic residual model, not a fitted alignment),
   level of detection about 14.3 cm. Inter-walk repeatability, Bessel-corrected
   over 500 trials, is 17.2 cm.
 - Buffered + grazing-gated carving cut false contradiction of a real 15 cm
-  partition from 49.4% (naive) to 0.0%, with removed-element negative
+  partition from 31.8% (naive) to 0.0%, with removed-element negative
   evidence 84.8% vs 91.9% naive.
 - 82.5% of injected hallucinated voxels (1,170 of 1,418 actually injected;
   1,560 geometric, 142 excluded as already measured) were carved by real

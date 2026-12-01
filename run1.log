@@ -1,10 +1,10 @@
 Q1 raw floorplan-anchored RMSE: 17.2 cm
 Q1 inter-walk repeatability (spread around per-marker mean, Bessel-corrected, 500 trials): 17.2 cm
 Q1 skeleton-aligned RMSE (stated synthetic post-alignment residual model, 5 cm/axis, not a fitted alignment): 7.2 cm  -> LoD floor ~ 14.3 cm
-Q2 naive: real partition falsely contradicted 49.4% of observed voxels | new wall support (pos|obs) 36.9% | removed hoarding carved evidence (neg|obs) 91.9%
+Q2 naive: real partition falsely contradicted 31.8% of observed voxels | new wall support (pos|obs) 36.9% | removed hoarding carved evidence (neg|obs) 91.9%
 Q2 buffered+grazing-gated: real partition falsely contradicted 0.0% of observed voxels | new wall support (pos|obs) 48.8% | removed hoarding carved evidence (neg|obs) 84.8%
 Q2 rotational (1.5 deg yaw, buffered+grazing-gated): real partition falsely contradicted 0.0% of observed voxels | new wall support (pos|obs) 18.0% | removed hoarding carved evidence (neg|obs) 82.6%
-Q3 generated voxels injected: 1418 | carved/deleted by day-2 real rays: 1170 (82.5%) | still remaining: 248 | correction events logged: 1170 | measured positive hits inside hallucinated volume (excluding pre-existing day-1 measurements): 7 | pre-existing day-1 positive voxels inside volume (excluded from injection and from audit): 140
+Q3 generated voxels injected: 1418 | carved/deleted by day-2 real rays: 1170 (82.5%) | still remaining: 248 | generated voxels cleared (correction events): 1170 | measured positive hits inside hallucinated volume (excluding pre-existing day-1 measurements): 7 | pre-existing day-1 positive voxels inside volume (excluded from injection and from audit): 140 | excluded at injection: 142 (140 at/above threshold, 2 sub-threshold positive, 0 weight-only)
 Q4 partition_wall: classified present (expected present) OK
 Q4 hoarding: classified absent (expected absent) OK
 Q4 new_office_wall: classified present (expected present) OK

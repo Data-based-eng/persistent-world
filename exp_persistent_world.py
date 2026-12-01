@@ -2,8 +2,6 @@ import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple
 
-np.random.seed(42)
-
 
 @dataclass
 class VoxelWorld:
@@ -13,12 +11,12 @@ class VoxelWorld:
     max_weight: float = 10.0
     gen_weight_cap: float = 0.25   # Strictly < 1 real observation; used as the injected gen_occ value in add_generated_box
     log_odds_cap: float = 6.0      # Clamped so old walls stay editable; used to cap occ_pos/occ_neg in integrate_rays
-    # trunc was removed (finding 11): it was defined but never read anywhere.
+    tsdf_trunc: float = 0.30       # Truncation distance in metres for TSDF fusion; tsdf values are stored normalised by it in [-1, 1]
 
     def __post_init__(self):
         self.tsdf = np.ones(self.dims, dtype=np.float32)
+        self.tsdf_weight = np.zeros(self.dims, dtype=np.float32)
         self.weight = np.zeros(self.dims, dtype=np.float32)
-        self.support = np.zeros(self.dims, dtype=np.int32)
         self.occ_pos = np.zeros(self.dims, dtype=np.float32)
         self.occ_neg = np.zeros(self.dims, dtype=np.float32)
         self.gen_occ = np.zeros(self.dims, dtype=np.float32)
@@ -38,21 +36,53 @@ class VoxelWorld:
         """
         bmin = np.asarray(bmin, dtype=np.float64)
         bmax = np.asarray(bmax, dtype=np.float64)
+        if np.any(bmax < bmin):
+            raise ValueError(f"inverted box: bmin {bmin} above bmax {bmax}")
         i0 = np.floor((bmin - self.origin) / self.voxel_size + 1e-9).astype(np.int64)
         i1 = np.ceil((bmax - self.origin) / self.voxel_size - 1e-9).astype(np.int64)
         i1 = np.maximum(i1, i0 + 1)
         i0 = np.clip(i0, 0, np.array(self.dims, dtype=np.int64))
         i1 = np.clip(i1, 0, np.array(self.dims, dtype=np.int64))
-        # Edge case: clipping can collapse a range to empty when a box
-        # lies in the clipped-off region but its surface face sits exactly
-        # on the grid boundary (floor_slab: -0.2..0.0 with origin z=0; its
-        # top-face hits land in voxel layer 0). In that case only, use the
-        # single boundary layer containing those surface hits.
+        # Edge case (audit M1): clipping can collapse a range to empty when
+        # a box's surface face sits exactly on the lower grid boundary
+        # (floor_slab: -0.2..0.0 with origin z=0; its top-face hits land in
+        # voxel layer 0). Rescue ONLY that case: the axis collapsed, the
+        # box's max face lies exactly on the clipped boundary index, and
+        # that index is inside the grid. A box lying entirely below the
+        # grid (max face below the boundary) or entirely above it stays
+        # empty, as it should.
         collapsed = i1 <= i0
         if np.any(collapsed):
             dims_arr = np.array(self.dims, dtype=np.int64)
-            i1 = np.where(collapsed, np.minimum(dims_arr, i0 + 1), i1)
+            face = (bmax - self.origin) / self.voxel_size
+            rescue = collapsed & (np.abs(face - i0) <= 1e-6) & (i0 < dims_arr)
+            i1 = np.where(rescue, np.minimum(dims_arr, i0 + 1), i1)
         return i0, i1
+
+    def box_slice(self, bmin: np.ndarray, bmax: np.ndarray):
+        """(i0, i1, slice tuple) for a box; the one place slices are built."""
+        i0, i1 = self.box_bounds(bmin, bmax)
+        sl = (slice(int(i0[0]), int(i1[0])), slice(int(i0[1]), int(i1[1])),
+              slice(int(i0[2]), int(i1[2])))
+        return i0, i1, sl
+
+    def _fuse_tsdf(self, idx: np.ndarray, sdf_norm: np.ndarray):
+        """Weighted TSDF fusion (audit H1). Each observation is a signed
+        distance normalised to [-1, 1]; per call, a voxel's observations
+        are averaged and fused with weight min(count, 2), the same
+        per-visit increment cap as occ_pos."""
+        if len(idx) == 0:
+            return
+        uniq, inv = np.unique(idx, axis=0, return_inverse=True)
+        counts = np.bincount(inv).astype(np.float64)
+        sdf_mean = np.bincount(inv, weights=sdf_norm) / counts
+        w_inc = np.minimum(counts, 2.0)
+        ix, iy, iz = uniq[:, 0], uniq[:, 1], uniq[:, 2]
+        w_old = self.tsdf_weight[ix, iy, iz].astype(np.float64)
+        self.tsdf[ix, iy, iz] = (
+            (w_old * self.tsdf[ix, iy, iz] + w_inc * sdf_mean) / (w_old + w_inc)
+        ).astype(np.float32)
+        self.tsdf_weight[ix, iy, iz] = np.minimum(self.max_weight, w_old + w_inc)
 
     def in_bounds(self, idx: np.ndarray) -> np.ndarray:
         if len(idx) == 0:
@@ -67,15 +97,16 @@ class VoxelWorld:
         """Inject generated geometry only into voxels with no measured
         evidence (finding 4, Lesson 1): skip voxels where occ_pos > 0
         or weight > 0. Count only actually injected voxels."""
-        i0, i1 = self.box_bounds(bmin, bmax)
-        sl = (slice(i0[0], i1[0]), slice(i0[1], i1[1]), slice(i0[2], i1[2]))
+        i0, i1, sl = self.box_slice(bmin, bmax)
         measured = (self.occ_pos[sl] > 0) | (self.weight[sl] > 0)
-        target = ~measured
+        # Audit L3: count only voxels newly injected by this call (not
+        # measured and not already generated), and accumulate the total.
+        target = (~measured) & (self.gen_occ[sl] <= 0)
         count = int(target.sum())
         region = self.gen_occ[sl]
         region[target] = self.gen_weight_cap
         self.gen_occ[sl] = region
-        self.gen_initial_voxels = count
+        self.gen_initial_voxels += count
         return count
 
     def integrate_rays(
@@ -93,6 +124,9 @@ class VoxelWorld:
             return
         vecs = hit_pts - cam_pos[None, :]
         dists = np.linalg.norm(vecs, axis=1)
+        # Known prototype limitation (audit L5, stated in RESULTS.md):
+        # hits within 0.25 m of the camera are discarded entirely,
+        # endpoint included.
         valid = dists > 0.25
         if not np.any(valid):
             return
@@ -113,6 +147,21 @@ class VoxelWorld:
         cos_inc = np.abs(np.sum((-dirs) * hit_normals, axis=1))
         non_grazing = cos_inc >= np.cos(np.deg2rad(grazing_deg))
 
+        # --- TSDF fusion (audit H1) ---
+        # Sample every valid ray's segment within tsdf_trunc of its
+        # endpoint, on both sides of the surface, plus the endpoint
+        # itself (signed distance 0). The signed distance of a sample at
+        # offset o from the endpoint is -o, normalised by tsdf_trunc.
+        step_tsdf = 0.8 * self.voxel_size
+        offs = np.append(np.arange(-self.tsdf_trunc, self.tsdf_trunc, step_tsdf), 0.0)
+        t_all = dists[:, None] + offs[None, :]
+        pts_all = cam_pos[None, None, :] + t_all[:, :, None] * dirs[:, None, :]
+        idx_all = self.world_to_idx(pts_all.reshape(-1, 3))
+        sdf_all = np.tile(np.clip(-offs / self.tsdf_trunc, -1.0, 1.0), len(dists))
+        keep = (t_all >= 0.0).reshape(-1) & self.in_bounds(idx_all)
+        if np.any(keep):
+            self._fuse_tsdf(idx_all[keep], sdf_all[keep])
+
         # Finding 8: per-ray margin combining pose and range noise in quadrature
         if buffered:
             margins = 2.0 * np.hypot(pose_sigma, depth_sigmas) + 0.5 * self.voxel_size
@@ -121,6 +170,9 @@ class VoxelWorld:
         step = 0.8 * self.voxel_size
 
         # --- A. Free-space carving ---
+        # Known prototype limitation (audit L5, stated in RESULTS.md):
+        # carving point-samples the ray at 0.8 voxel steps, so a ray
+        # clipping a voxel corner with a shorter chord can skip it.
         carve_mask = non_grazing if buffered else np.ones(len(dists), dtype=bool)
         carve_ends = dists - margins
         active_c = np.where(carve_mask & (carve_ends > 0.25))[0]
@@ -160,14 +212,16 @@ class VoxelWorld:
             uniq_h, inv_h = np.unique(hit_idx, axis=0, return_inverse=True)
             w_add = np.bincount(inv_h, weights=np.where(ng_h, 1.0, 0.25))
             ix, iy, iz = uniq_h[:, 0], uniq_h[:, 1], uniq_h[:, 2]
-            self.support[ix, iy, iz] += 1
+            # Audit L4: occ_pos and weight take the SAME per-visit
+            # increment, capped at 2.0, so the two evidence stores mean
+            # the same thing per visit. (TSDF fusion lives in _fuse_tsdf,
+            # fed by the ray-segment samples above; audit H1.)
+            w_inc = np.minimum(w_add, 2.0)
             self.occ_pos[ix, iy, iz] = np.minimum(
-                self.log_odds_cap, self.occ_pos[ix, iy, iz] + np.minimum(w_add, 2.0)
+                self.log_odds_cap, self.occ_pos[ix, iy, iz] + w_inc
             )
             w_old = self.weight[ix, iy, iz]
-            w_new = np.minimum(self.max_weight, w_old + w_add)
-            self.tsdf[ix, iy, iz] = (w_old * self.tsdf[ix, iy, iz]) / np.maximum(w_new, 1e-6)
-            self.weight[ix, iy, iz] = w_new
+            self.weight[ix, iy, iz] = np.minimum(self.max_weight, w_old + w_inc)
             gen_ov = self.gen_occ[ix, iy, iz] > 0
             if np.any(gen_ov):
                 self.gen_carved_events += int(gen_ov.sum())
@@ -177,7 +231,6 @@ class VoxelWorld:
 @dataclass
 class BoxElement:
     name: str
-    category: str
     bmin: np.ndarray
     bmax: np.ndarray
     present_days: Tuple[int, ...]
@@ -186,7 +239,10 @@ class BoxElement:
 def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxElement], day: int):
     """Finding 3: normalized dirs, parallel axes handled with inf,
     explicit miss outside the slab on a parallel axis, normals from
-    non-parallel axes only."""
+    non-parallel axes only.
+    Audit L1: there is no minimum-range cutoff. A ray entering a box
+    any positive distance away hits its entry face, and a ray starting
+    inside a box hits its exit face (with the exit face's normal)."""
     active = [b for b in boxes if day in b.present_days]
     dirs = np.asarray(dirs, dtype=np.float64)
     norms = np.linalg.norm(dirs, axis=1, keepdims=True)
@@ -195,7 +251,7 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
     origin = np.asarray(origin, dtype=np.float64)
     best_t = np.full(len(dirs), np.inf, dtype=np.float64)
     best_n = np.zeros((len(dirs), 3), dtype=np.float64)
-    min_t = 0.05
+    eps = 1e-9
     parallel = np.abs(dirs) <= 1e-12
     with np.errstate(divide="ignore", invalid="ignore"):
         inv_d = np.where(parallel, 0.0, 1.0 / np.where(parallel, 1.0, dirs))
@@ -209,14 +265,27 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
             t2 = np.where(parallel, np.inf, t2)
             tmin, tmax = np.minimum(t1, t2), np.maximum(t1, t2)
             t_enter, t_exit = np.max(tmin, axis=1), np.min(tmax, axis=1)
-            hit = (~outside) & (t_exit >= t_enter) & (t_enter > min_t) & (t_enter < best_t)
+            enter_ok = (~outside) & (t_exit >= t_enter) & (t_enter > eps)
+            inside_ok = (~outside) & (t_enter <= eps) & (t_exit > eps)
+            cand = np.where(enter_ok, t_enter, np.where(inside_ok, t_exit, np.inf))
+            hit = cand < best_t
             if np.any(hit):
-                best_t[hit] = t_enter[hit]
-                # Normals from non-parallel axes only: tmin for parallel is -inf, so argmax never picks it unless all parallel (impossible for a normalized dir)
-                axis = np.argmax(tmin[hit], axis=1)
+                best_t[hit] = cand[hit]
+                # Entry hit: normal from the entry axis (argmax of tmin,
+                # never a parallel axis, whose tmin is -inf), facing
+                # against the ray. Inside hit: normal from the exit axis
+                # (argmin of tmax), facing along the ray.
+                is_inside = inside_ok[hit]
+                axis = np.where(is_inside,
+                                  np.argmin(tmax[hit], axis=1),
+                                  np.argmax(tmin[hit], axis=1))
                 normals = np.zeros((int(hit.sum()), 3))
                 hit_dirs = dirs[hit]
-                normals[np.arange(int(hit.sum())), axis] = -np.sign(hit_dirs[np.arange(int(hit.sum())), axis])
+                rows = np.arange(int(hit.sum()))
+                signs = np.where(is_inside,
+                                 np.sign(hit_dirs[rows, axis]),
+                                 -np.sign(hit_dirs[rows, axis]))
+                normals[rows, axis] = signs
                 best_n[hit] = normals
     valid = np.isfinite(best_t)
     return origin[None, :] + best_t[valid, None] * dirs[valid], best_n[valid], dirs[valid], best_t[valid]
@@ -240,9 +309,10 @@ def sample_360_dirs(n_az=120, n_el=45) -> np.ndarray:
 def elem_metrics(w: VoxelWorld, elem: BoxElement):
     """Finding 4: surface-shell scoring only. Interior voxels are
     excluded entirely. obs uses the same thresholds as the ratios
-    (pos >= 1.0, neg >= 2.0)."""
-    i0, i1 = w.box_bounds(elem.bmin, elem.bmax)
-    sl = (slice(i0[0], i1[0]), slice(i0[1], i1[1]), slice(i0[2], i1[2]))
+    (pos >= 1.0, neg >= 2.0). Audit M4: cont_r uses the same
+    neg > pos condition as neg_r, so a voxel counts as contradicted
+    only when negative evidence actually beats positive evidence."""
+    i0, i1, sl = w.box_slice(elem.bmin, elem.bmax)
     pos_full = w.occ_pos[sl]
     neg_full = w.occ_neg[sl]
     shape = pos_full.shape
@@ -262,7 +332,7 @@ def elem_metrics(w: VoxelWorld, elem: BoxElement):
         return 0.0, 0.0, 0.0, 0.0
     pos_r = float((pos >= 1.0).sum()) / n_obs
     neg_r = float(((neg >= 2.0) & (neg > pos)).sum()) / n_obs
-    cont_r = float(((pos >= 1.0) & (neg >= 2.0)).sum()) / n_obs
+    cont_r = float(((pos >= 1.0) & (neg >= 2.0) & (neg > pos)).sum()) / n_obs
     obs_f = float(n_obs) / max(1, n_shell)
     return pos_r, neg_r, cont_r, obs_f
 
@@ -276,36 +346,36 @@ def classify_element(w: VoxelWorld, elem: BoxElement) -> str:
     return "present" if pos_r >= 0.45 else "absent"
 
 
-def B(name, cat, lo, hi, days):
-    return BoxElement(name, cat, np.array(lo, dtype=np.float64),
+def B(name, lo, hi, days):
+    return BoxElement(name, np.array(lo, dtype=np.float64),
                       np.array(hi, dtype=np.float64), tuple(days))
 
 GEO_ONLY = [
-    B("floor_geo", "geo", (-0.5, -0.5, -0.2), (12.5, 8.5, 0.0), (1, 2, 3)),
-    B("north_wall", "geo", (-0.1, 7.9, 0.0), (12.1, 8.1, 3.0), (1, 2, 3)),
-    B("south_wall", "geo", (-0.1, -0.1, 0.0), (12.1, 0.1, 3.0), (1, 2, 3)),
-    B("west_wall", "geo", (-0.1, -0.1, 0.0), (0.1, 8.1, 3.0), (1, 2, 3)),
-    B("east_wall", "geo", (11.9, -0.1, 0.0), (12.1, 8.1, 3.0), (1, 2, 3)),
-    B("closet_west", "geo", (8.95, 6.0, 0.0), (9.10, 8.0, 3.0), (1, 2, 3)),
+    B("floor_geo", (-0.5, -0.5, -0.2), (12.5, 8.5, 0.0), (1, 2, 3)),
+    B("north_wall", (-0.1, 7.9, 0.0), (12.1, 8.1, 3.0), (1, 2, 3)),
+    B("south_wall", (-0.1, -0.1, 0.0), (12.1, 0.1, 3.0), (1, 2, 3)),
+    B("west_wall", (-0.1, -0.1, 0.0), (0.1, 8.1, 3.0), (1, 2, 3)),
+    B("east_wall", (11.9, -0.1, 0.0), (12.1, 8.1, 3.0), (1, 2, 3)),
+    B("closet_west", (8.95, 6.0, 0.0), (9.10, 8.0, 3.0), (1, 2, 3)),
 ]
 
 ELEMENTS = [
-    B("partition_wall", "structure", (5.95, 0.1, 0.0), (6.10, 7.9, 3.0), (1, 2, 3)),
-    B("hoarding", "temp", (1.95, 3.95, 0.0), (2.10, 6.05, 2.4), (1,)),
-    B("new_office_wall", "structure", (8.95, 0.1, 0.0), (9.10, 4.0, 3.0), (2, 3)),
-    B("column_1", "structure", (3.8, 1.8, 0.0), (4.2, 2.2, 3.0), (1, 2, 3)),
-    B("column_2", "structure", (7.8, 5.8, 0.0), (8.2, 6.2, 3.0), (1, 2, 3)),
-    B("mep_duct_1", "mep", (0.1, 3.3, 2.5), (11.9, 3.7, 2.8), (2, 3)),
-    B("closet_front_door", "structure", (9.0, 5.95, 0.0), (12.0, 6.10, 3.0), (1, 2, 3)),
-    B("floor_slab", "structure", (0.0, 0.0, -0.2), (12.0, 8.0, 0.0), (1, 2, 3)),
-    B("unobs_panel_1", "mep", (10.0, 7.50, 0.8), (11.0, 7.65, 1.8), (1, 2, 3)),
-    B("unobs_pipe_2", "mep", (9.3, 7.0, 2.2), (11.5, 7.15, 2.35), (1, 2, 3)),
+    B("partition_wall", (5.95, 0.1, 0.0), (6.10, 7.9, 3.0), (1, 2, 3)),
+    B("hoarding", (1.95, 3.95, 0.0), (2.10, 6.05, 2.4), (1,)),
+    B("new_office_wall", (8.95, 0.1, 0.0), (9.10, 4.0, 3.0), (2, 3)),
+    B("column_1", (3.8, 1.8, 0.0), (4.2, 2.2, 3.0), (1, 2, 3)),
+    B("column_2", (7.8, 5.8, 0.0), (8.2, 6.2, 3.0), (1, 2, 3)),
+    B("mep_duct_1", (0.1, 3.3, 2.5), (11.9, 3.7, 2.8), (2, 3)),
+    B("closet_front_door", (9.0, 5.95, 0.0), (12.0, 6.10, 3.0), (1, 2, 3)),
+    B("floor_slab", (0.0, 0.0, -0.2), (12.0, 8.0, 0.0), (1, 2, 3)),
+    B("unobs_panel_1", (10.0, 7.50, 0.8), (11.0, 7.65, 1.8), (1, 2, 3)),
+    B("unobs_pipe_2", (9.3, 7.0, 2.2), (11.5, 7.15, 2.35), (1, 2, 3)),
 ]
 ELEM = {e.name: e for e in ELEMENTS}
 ALL_BOXES = GEO_ONLY + ELEMENTS
 
 # Finding 10: single source of truth for the hallucinated wall in Q3
-HALLUCINATED_WALL = B("hallucinated_wall", "generated", (2.0, 5.18, 0.0), (4.0, 5.33, 2.6), ())
+HALLUCINATED_WALL = B("hallucinated_wall", (2.0, 5.18, 0.0), (4.0, 5.33, 2.6), ())
 
 STATIONS = [
     (1.5, 1.5), (3.0, 4.5), (4.5, 1.5), (7.5, 1.5), (8.3, 4.5),
@@ -323,7 +393,7 @@ def observe_day(world, day, shift, noise_base, buffered, pose_sigma=0.20, seed=0
     centre = np.array([6.0, 4.0, 0.0])
     yaw = np.deg2rad(yaw_deg)
     cos_y, sin_y = np.cos(yaw), np.sin(yaw)
-    for si, (sx, sy) in enumerate(STATIONS):
+    for sx, sy in STATIONS:
         cam = np.array([sx, sy, 1.6])
         hits, normals, dirs, best_t = ray_box_intersect(cam, DIRS, ALL_BOXES, day)
         if len(hits) == 0:
@@ -395,52 +465,59 @@ def q1(n_trials=500):
     print(f"Q1 skeleton-aligned RMSE (stated synthetic post-alignment residual model, 5 cm/axis, not a fitted alignment): {skel_rmse * 100:.1f} cm  -> LoD floor ~ {2 * skel_rmse * 100:.1f} cm")
 
 
+def _report_q2(label, w):
+    p = elem_metrics(w, ELEM["partition_wall"])
+    n = elem_metrics(w, ELEM["new_office_wall"])
+    h = elem_metrics(w, ELEM["hoarding"])
+    print(f"Q2 {label}: real partition falsely contradicted {p[2] * 100:.1f}% of observed voxels | "
+          f"new wall support (pos|obs) {n[0] * 100:.1f}% | "
+          f"removed hoarding carved evidence (neg|obs) {h[1] * 100:.1f}%")
+
+
 def q2():
     shift = (0.141, 0.141, 0.0)
     for label, buffered in (("naive", False), ("buffered+grazing-gated", True)):
         w = new_world()
         observe_day(w, 1, (0, 0, 0), 0.010, buffered, seed=11)
         observe_day(w, 2, shift, 0.020, buffered, seed=12)
-        p = elem_metrics(w, ELEM["partition_wall"])
-        n = elem_metrics(w, ELEM["new_office_wall"])
-        h = elem_metrics(w, ELEM["hoarding"])
-        print(f"Q2 {label}: real partition falsely contradicted {p[2] * 100:.1f}% of observed voxels | "
-              f"new wall support (pos|obs) {n[0] * 100:.1f}% | "
-              f"removed hoarding carved evidence (neg|obs) {h[1] * 100:.1f}%")
+        _report_q2(label, w)
     # Finding 8: rotational-error case (1.5 degree yaw on day 2, buffered)
     w = new_world()
     observe_day(w, 1, (0, 0, 0), 0.010, True, seed=11)
     observe_day(w, 2, shift, 0.020, True, seed=12, yaw_deg=1.5)
-    p = elem_metrics(w, ELEM["partition_wall"])
-    n = elem_metrics(w, ELEM["new_office_wall"])
-    h = elem_metrics(w, ELEM["hoarding"])
-    print(f"Q2 rotational (1.5 deg yaw, buffered+grazing-gated): real partition falsely contradicted {p[2] * 100:.1f}% of observed voxels | "
-          f"new wall support (pos|obs) {n[0] * 100:.1f}% | "
-          f"removed hoarding carved evidence (neg|obs) {h[1] * 100:.1f}%")
+    _report_q2("rotational (1.5 deg yaw, buffered+grazing-gated)", w)
 
 
 def q3():
     w = new_world()
     observe_day(w, 1, (0, 0, 0), 0.010, True, seed=21)
-    # Snapshot pre-existing measured positives inside the hallucinated volume (Lesson 1 audit exclusion)
-    i0_pre, i1_pre = w.box_bounds(HALLUCINATED_WALL.bmin, HALLUCINATED_WALL.bmax)
-    sl_pre = (slice(i0_pre[0], i1_pre[0]), slice(i0_pre[1], i1_pre[1]), slice(i0_pre[2], i1_pre[2]))
+    # Snapshot pre-existing measured evidence inside the hallucinated
+    # volume (Lesson 1 audit exclusion), with its composition so the
+    # excluded count is auditable (audit M3): at/above the 1.0 threshold,
+    # sub-threshold positive (0 < occ_pos < 1.0), and weight-only
+    # (weight > 0 with occ_pos == 0; expected 0, because the endpoint
+    # update always writes occ_pos and weight together).
+    i0_pre, i1_pre, sl_pre = w.box_slice(HALLUCINATED_WALL.bmin, HALLUCINATED_WALL.bmax)
     pre_pos_mask = (w.occ_pos[sl_pre] >= 1.0).copy()
+    pre_sub_mask = ((w.occ_pos[sl_pre] > 0) & (w.occ_pos[sl_pre] < 1.0)).copy()
+    pre_wonly_mask = ((w.weight[sl_pre] > 0) & (w.occ_pos[sl_pre] <= 0)).copy()
     w.add_generated_box(HALLUCINATED_WALL.bmin, HALLUCINATED_WALL.bmax)
     initial = w.gen_initial_voxels
     observe_day(w, 2, (0.141, 0.141, 0.0), 0.020, True, seed=22)
-    remaining = int((w.gen_occ > 0).sum())
-    i0, i1 = w.box_bounds(HALLUCINATED_WALL.bmin, HALLUCINATED_WALL.bmax)
-    sl = (slice(i0[0], i1[0]), slice(i0[1], i1[1]), slice(i0[2], i1[2]))
-    pos_now = (w.occ_pos[sl] >= 1.0)
+    # Audit L3: remaining is counted inside the hallucinated volume,
+    # not grid-wide, so the accounting holds with other injections.
+    remaining = int((w.gen_occ[sl_pre] > 0).sum())
+    pos_now = (w.occ_pos[sl_pre] >= 1.0)
     # Exclude pre-existing day-1 measurements from the contamination count
     pos_inside = int((pos_now & ~pre_pos_mask).sum())
     pos_pre = int(pre_pos_mask.sum())
     print(f"Q3 generated voxels injected: {initial} | carved/deleted by day-2 real rays: "
           f"{initial - remaining} ({(initial - remaining) / max(1, initial) * 100:.1f}%) | "
-          f"still remaining: {remaining} | correction events logged: {w.gen_carved_events} | "
+          f"still remaining: {remaining} | generated voxels cleared (correction events): {w.gen_carved_events} | "
           f"measured positive hits inside hallucinated volume (excluding pre-existing day-1 measurements): {pos_inside} | "
-          f"pre-existing day-1 positive voxels inside volume (excluded from injection and from audit): {pos_pre}")
+          f"pre-existing day-1 positive voxels inside volume (excluded from injection and from audit): {pos_pre} | "
+          f"excluded at injection: {pos_pre + int(pre_sub_mask.sum()) + int(pre_wonly_mask.sum())} "
+          f"({pos_pre} at/above threshold, {int(pre_sub_mask.sum())} sub-threshold positive, {int(pre_wonly_mask.sum())} weight-only)")
 
 
 def q4():

@@ -17,7 +17,7 @@ def test_box_bounds_no_bleed_on_grid_boundary():
     assert (i1 - i0).tolist() == [3, 3, 3]
 
 def test_ray_box_parallel_axis_aligned_hit():
-    box = B("b", "geo", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
     origin = np.array([0.0, 1.5, 1.0])
     dirs = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
     hits, normals, d, t = ray_box_intersect(origin, dirs, [box], 1)
@@ -28,14 +28,14 @@ def test_ray_box_parallel_axis_aligned_hit():
     assert np.linalg.norm(normals[0]) == 1.0
 
 def test_ray_box_parallel_outside_slab_miss():
-    box = B("b", "geo", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
     origin = np.array([0.0, 5.0, 1.0])  # parallel in x, outside y slab
     dirs = np.array([[1.0, 0.0, 0.0]])
     hits, normals, d, t = ray_box_intersect(origin, dirs, [box], 1)
     assert len(hits) == 0
 
 def test_ray_box_parallel_on_boundary():
-    box = B("b", "geo", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
     origin = np.array([0.0, 1.0, 1.0])  # exactly on y boundary plane
     dirs = np.array([[1.0, 0.0, 0.0]])
     hits, normals, d, t = ray_box_intersect(origin, dirs, [box], 1)
@@ -62,30 +62,21 @@ def test_elem_metrics_surface_shell_scoring():
     from exp_persistent_world import elem_metrics, ELEM
     w = new_world()
     elem = ELEM["column_1"]  # 0.4 x 0.4 x 3.0 -> 4x4x30 voxels, interior 2x2x28
-    i0, i1 = w.box_bounds(elem.bmin, elem.bmax)
-    sl = (slice(i0[0], i1[0]), slice(i0[1], i1[1]), slice(i0[2], i1[2]))
-    # Fill interior with strong negative evidence, shell with positive
+    i0, i1, sl = w.box_slice(elem.bmin, elem.bmax)
+    # Fill the whole box with strong negative evidence, then set the
+    # six outer faces to positive with no negative: the shell.
     w.occ_neg[sl] = 6.0
-    # Shell: set pos on outer shell only - reconstruct shell mask by edges
-    pos = np.zeros_like(w.occ_pos[sl])
-    # Use elem_metrics logic: after setting interior neg only and shell pos, pos_r should be 1
-    # Set whole box pos then clear interior neg overlap check: simpler set shell voxels pos via indices
-    arr_pos = w.occ_pos[sl]
-    arr_neg = w.occ_neg[sl]
-    # interior indices 1:-1 in x/y, 1:-1 in z
-    # Shell pos
-    w.occ_pos[i0[0], i0[1]:i1[1], i0[2]:i1[2]] = 2.0
-    w.occ_neg[i0[0], i0[1]:i1[1], i0[2]:i1[2]] = 0.0
-    w.occ_pos[i1[0]-1, i0[1]:i1[1], i0[2]:i1[2]] = 2.0
-    w.occ_neg[i1[0]-1, i0[1]:i1[1], i0[2]:i1[2]] = 0.0
-    w.occ_pos[i0[0]:i1[0], i0[1], i0[2]:i1[2]] = 2.0
-    w.occ_neg[i0[0]:i1[0], i0[1], i0[2]:i1[2]] = 0.0
-    w.occ_pos[i0[0]:i1[0], i1[1]-1, i0[2]:i1[2]] = 2.0
-    w.occ_neg[i0[0]:i1[0], i1[1]-1, i0[2]:i1[2]] = 0.0
-    w.occ_pos[i0[0]:i1[0], i0[1]:i1[1], i0[2]] = 2.0
-    w.occ_neg[i0[0]:i1[0], i0[1]:i1[1], i0[2]] = 0.0
-    w.occ_pos[i0[0]:i1[0], i0[1]:i1[1], i1[2]-1] = 2.0
-    w.occ_neg[i0[0]:i1[0], i0[1]:i1[1], i1[2]-1] = 0.0
+    faces = [
+        (int(i0[0]), slice(int(i0[1]), int(i1[1])), slice(int(i0[2]), int(i1[2]))),
+        (int(i1[0]) - 1, slice(int(i0[1]), int(i1[1])), slice(int(i0[2]), int(i1[2]))),
+        (slice(int(i0[0]), int(i1[0])), int(i0[1]), slice(int(i0[2]), int(i1[2]))),
+        (slice(int(i0[0]), int(i1[0])), int(i1[1]) - 1, slice(int(i0[2]), int(i1[2]))),
+        (slice(int(i0[0]), int(i1[0])), slice(int(i0[1]), int(i1[1])), int(i0[2])),
+        (slice(int(i0[0]), int(i1[0])), slice(int(i0[1]), int(i1[1])), int(i1[2]) - 1),
+    ]
+    for face in faces:
+        w.occ_pos[face] = 2.0
+        w.occ_neg[face] = 0.0
     pos_r, neg_r, cont_r, obs_f = elem_metrics(w, elem)
     # Interior neg (6.0) must be ignored: neg_r and cont_r should be 0, pos_r 1
     assert pos_r == 1.0, (pos_r, neg_r, cont_r, obs_f)
@@ -102,3 +93,183 @@ def test_elem_metrics_obs_thresholds():
     w.occ_neg[i0[0], i0[1], i0[2]] = 0.25
     pos_r, neg_r, cont_r, obs_f = elem_metrics(w, elem)
     assert obs_f == 0.0
+
+# --- Audit fix tests (H1, M1, M4, L1, L3, L4, L5) ---
+
+import pytest
+from exp_persistent_world import elem_metrics, classify_element, ELEM
+
+def test_box_bounds_floor_face_on_lower_boundary():
+    # The intended M1 rescue: a box whose top face sits exactly on the
+    # lower grid boundary (floor_slab, z -0.2..0.0, origin z=0) maps to
+    # the single boundary layer 0 on that axis.
+    w = new_world()
+    i0, i1 = w.box_bounds(np.array([0.0, 0.0, -0.2]), np.array([12.0, 8.0, 0.0]))
+    assert (int(i0[2]), int(i1[2])) == (0, 1)
+    assert (i1 - i0).tolist() == [120, 80, 1]
+
+def test_box_bounds_below_grid_stays_empty():
+    # M1 sibling case: a box entirely below the grid (max face NOT on
+    # the boundary) must not invent layer 0.
+    w = new_world()
+    i0, i1 = w.box_bounds(np.array([2.0, 2.0, -0.5]), np.array([3.0, 3.0, -0.2]))
+    assert int(i1[2]) <= int(i0[2])
+    elem = B("below", (2.0, 2.0, -0.5), (3.0, 3.0, -0.2), (1,))
+    assert elem_metrics(w, elem) == (0.0, 0.0, 0.0, 0.0)
+    assert w.add_generated_box(elem.bmin, elem.bmax) == 0
+    assert int((w.gen_occ > 0).sum()) == 0
+
+def test_box_bounds_above_grid_stays_empty():
+    w = new_world()
+    i0, i1 = w.box_bounds(np.array([2.0, 2.0, 3.2]), np.array([3.0, 3.0, 3.6]))
+    assert int(i1[2]) <= int(i0[2])
+
+def test_box_bounds_inverted_raises():
+    w = new_world()
+    with pytest.raises(ValueError):
+        w.box_bounds(np.array([3.0, 0.0, 0.0]), np.array([2.0, 1.0, 1.0]))
+
+def test_ray_box_inside_origin_hits_exit_face():
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    origin = np.array([1.5, 1.5, 1.0])  # inside the box
+    hits, normals, d, t = ray_box_intersect(origin, np.array([[1.0, 0.0, 0.0]]), [box], 1)
+    assert len(hits) == 1
+    assert np.allclose(hits[0], [2.0, 1.5, 1.0])
+    assert np.allclose(normals[0], [1.0, 0.0, 0.0])
+
+def test_ray_box_near_face_under_5cm_hits():
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    origin = np.array([0.98, 1.5, 1.0])  # entry face 0.02 m away
+    hits, normals, d, t = ray_box_intersect(origin, np.array([[1.0, 0.0, 0.0]]), [box], 1)
+    assert len(hits) == 1
+    assert np.allclose(hits[0], [1.0, 1.5, 1.0])
+    assert np.allclose(normals[0], [-1.0, 0.0, 0.0])
+
+def test_ray_box_nearest_of_two_and_day_filter():
+    near = B("near", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (2,))
+    far = B("far", (3.0, 1.0, 0.0), (4.0, 2.0, 2.0), (1, 2))
+    origin = np.array([0.0, 1.5, 1.0])
+    dirs = np.array([[1.0, 0.0, 0.0]])
+    hits, normals, d, t = ray_box_intersect(origin, dirs, [near, far], 1)
+    assert len(hits) == 1 and np.allclose(hits[0], [3.0, 1.5, 1.0])  # near absent day 1
+    hits, normals, d, t = ray_box_intersect(origin, dirs, [near, far], 2)
+    assert len(hits) == 1 and np.allclose(hits[0], [1.0, 1.5, 1.0])  # near wins day 2
+
+def _one_ray_world(hit_pt, cam=(0.0, 1.5, 1.5)):
+    w = new_world()
+    cam = np.array(cam)
+    hits = np.array([hit_pt], dtype=np.float64)
+    normals = np.array([[-1.0, 0.0, 0.0]])
+    return w, cam, hits, normals
+
+def test_tsdf_fusion_surface_and_free_space():
+    # H1: a hit at x=2.0 must give the surface voxel a near-zero signed
+    # distance, a voxel in front of it a positive value in (0, 1), a
+    # voxel behind it a negative value, and leave distant voxels at
+    # the unobserved 1.0 with zero TSDF weight.
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    surf = tuple(w.world_to_idx(np.array([[2.0, 1.5, 1.5]]))[0])
+    front = tuple(w.world_to_idx(np.array([[1.85, 1.5, 1.5]]))[0])
+    behind = tuple(w.world_to_idx(np.array([[2.25, 1.5, 1.5]]))[0])
+    assert w.tsdf_weight[surf] > 0
+    assert -0.75 < float(w.tsdf[surf]) < 0.25
+    assert 0.0 < float(w.tsdf[front]) < 1.0
+    assert float(w.tsdf[behind]) < 0.0
+    assert float(w.tsdf[0, 0, 0]) == 1.0 and float(w.tsdf_weight[0, 0, 0]) == 0.0
+
+def test_endpoint_weight_capped_like_occ_pos():
+    # L4: 20 rays landing in one voxel in a single call move both
+    # occ_pos and weight by at most 2.0.
+    w = new_world()
+    cam = np.array([0.0, 1.5, 1.5])
+    hits = np.tile(np.array([[2.0, 1.5, 1.5]]), (20, 1))
+    normals = np.tile(np.array([[-1.0, 0.0, 0.0]]), (20, 1))
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    v = tuple(w.world_to_idx(np.array([[2.0, 1.5, 1.5]]))[0])
+    assert float(w.occ_pos[v]) == 2.0
+    assert float(w.weight[v]) == 2.0
+
+def test_integrate_empty_and_close_hit_are_noops():
+    # L5 pinned behaviour: empty input and hits within 0.25 m change
+    # nothing (documented prototype limitation).
+    w = new_world()
+    cam = np.array([0.0, 1.5, 1.5])
+    w.integrate_rays(cam, np.zeros((0, 3)), np.zeros((0, 3)))
+    w.integrate_rays(cam, np.array([[0.2, 1.5, 1.5]]), np.array([[-1.0, 0.0, 0.0]]), buffered=False)
+    assert int((w.occ_pos > 0).sum()) == 0
+    assert int((w.occ_neg > 0).sum()) == 0
+
+def test_carving_clears_generated_voxels():
+    # One ray carves only the voxels it passes through: the box is
+    # 5 x 10 x 10 voxels, the ray crosses 5 of them (x at y=1.5, z=1.5).
+    w = new_world()
+    n = w.add_generated_box(np.array([1.0, 1.0, 1.0]), np.array([1.5, 2.0, 2.0]))
+    assert n == 500
+    cam = np.array([0.0, 1.5, 1.5])
+    hits = np.array([[3.0, 1.5, 1.5]])
+    normals = np.array([[-1.0, 0.0, 0.0]])
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    assert w.gen_carved_events == 5
+    assert int((w.gen_occ > 0).sum()) == n - 5
+    on_ray = tuple(w.world_to_idx(np.array([[1.2, 1.5, 1.5]]))[0])
+    off_ray = tuple(w.world_to_idx(np.array([[1.2, 1.1, 1.1]]))[0])
+    assert float(w.gen_occ[on_ray]) == 0.0
+    assert float(w.gen_occ[off_ray]) > 0
+
+def test_add_generated_box_second_call_counts_only_new():
+    # L3: re-injecting the same box injects nothing new and the
+    # accumulated total does not double-count.
+    w = new_world()
+    bmin = np.array([2.0, 2.0, 0.0]); bmax = np.array([3.0, 3.0, 1.0])
+    first = w.add_generated_box(bmin, bmax)
+    second = w.add_generated_box(bmin, bmax)
+    assert first > 0 and second == 0
+    assert w.gen_initial_voxels == first
+
+def test_cont_r_requires_negative_to_beat_positive():
+    # M4: shell voxels with pos 6 / neg 2 are observed and positive,
+    # not contradicted; with pos 2 / neg 6 they are contradicted.
+    w = new_world()
+    elem = ELEM["column_1"]
+    i0, i1, sl = w.box_slice(elem.bmin, elem.bmax)
+    w.occ_pos[sl] = 6.0; w.occ_neg[sl] = 2.0
+    pos_r, neg_r, cont_r, obs_f = elem_metrics(w, elem)
+    assert cont_r == 0.0 and neg_r == 0.0 and pos_r == 1.0
+    w.occ_pos[sl] = 2.0; w.occ_neg[sl] = 6.0
+    pos_r, neg_r, cont_r, obs_f = elem_metrics(w, elem)
+    assert cont_r == 1.0 and neg_r == 1.0
+
+def test_classify_element_states():
+    elem = ELEM["column_1"]
+    w = new_world()
+    assert classify_element(w, elem) == "unobserved"
+    i0, i1, sl = w.box_slice(elem.bmin, elem.bmax)
+    w.occ_pos[sl] = 2.0
+    assert classify_element(w, elem) == "present"
+    w2 = new_world()
+    w2.occ_neg[sl] = 6.0
+    assert classify_element(w2, elem) == "absent"
+    w3 = new_world()
+    w3.occ_pos[sl] = 2.0; w3.occ_neg[sl] = 6.0
+    assert classify_element(w3, elem) == "contradicted"
+
+# --- End-to-end results regression (audit M2) ---
+# Runs the full experiment exactly as run1.log was produced and pins
+# every headline line, so a code change that moves a published number
+# fails the suite instead of drifting silently. Takes about 10 s.
+
+def test_q1_to_q4_end_to_end_regression(capsys):
+    from exp_persistent_world import q1, q2, q3, q4
+    q1(); q2(); q3(); q4()
+    out = capsys.readouterr().out
+    assert "Q1 raw floorplan-anchored RMSE: 17.2 cm" in out
+    assert "Q1 inter-walk repeatability (spread around per-marker mean, Bessel-corrected, 500 trials): 17.2 cm" in out
+    assert "Q1 skeleton-aligned RMSE (stated synthetic post-alignment residual model, 5 cm/axis, not a fitted alignment): 7.2 cm  -> LoD floor ~ 14.3 cm" in out
+    assert "Q2 naive: real partition falsely contradicted 31.8% of observed voxels | new wall support (pos|obs) 36.9% | removed hoarding carved evidence (neg|obs) 91.9%" in out
+    assert "Q2 buffered+grazing-gated: real partition falsely contradicted 0.0% of observed voxels | new wall support (pos|obs) 48.8% | removed hoarding carved evidence (neg|obs) 84.8%" in out
+    assert "Q2 rotational (1.5 deg yaw, buffered+grazing-gated): real partition falsely contradicted 0.0% of observed voxels | new wall support (pos|obs) 18.0% | removed hoarding carved evidence (neg|obs) 82.6%" in out
+    assert "Q3 generated voxels injected: 1418 | carved/deleted by day-2 real rays: 1170 (82.5%) | still remaining: 248 | generated voxels cleared (correction events): 1170" in out
+    assert "excluded at injection: 142 (140 at/above threshold, 2 sub-threshold positive, 0 weight-only)" in out
+    assert "Q4 score: 10 / 10 correct" in out
+    assert "MISMATCH" not in out

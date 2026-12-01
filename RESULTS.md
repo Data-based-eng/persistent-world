@@ -15,9 +15,20 @@ visit shift and depth noise growing as 1/cos(incidence), capped at 20 cm.
 Marker noise model (stated, not fitted): 10 cm/axis per observation,
 7 cm/axis per walk bias, 5 cm/axis skeleton alignment residual.
 Full output: run1.log (the regenerated run).
+Regenerated again 2026-12-01 after the full code audit fixes (branch
+fix-audit-findings): exactly one headline number moved, the Q2 naive
+contradiction rate, 49.4% to 31.8%, because "contradicted" now requires
+negative evidence to beat positive evidence on the voxel (audit M4).
+The audit note at the end lists what else was fixed and verified
+unchanged. The end-to-end regression test in
+test_exp_persistent_world.py now pins every headline line below.
 Limitation: Q2, Q3 and Q4 each run on a single fixed seed (seed values in
 the code). Only Q1 averages over many Monte Carlo trials (500). Single-seed
 results should be read as one measured realisation, not a distribution.
+Known prototype limitations (audit L5): hits within 0.25 m of the camera
+are discarded entirely, endpoint included; and free-space carving
+point-samples each ray at 0.8 voxel steps, so a ray clipping a voxel
+corner with a shorter chord can skip that voxel.
 Known prototype simplification: grazing gating uses ground-truth box
 normals from the simulator (oracle normals). A real 360 depth system must
 estimate normals from noisy depth; that estimation is not modelled here.
@@ -33,7 +44,7 @@ estimate normals from noisy depth; that estimation is not modelled here.
 
 ## Q2: carving under a 20 cm shift (15 cm partition)
 
-- Naive carving: real partition falsely contradicted 49.4% of observed
+- Naive carving: real partition falsely contradicted 31.8% of observed
   shell voxels; new wall support 36.9%; removed hoarding negative
   evidence 91.9%.
 - Buffered (per-ray margin from pose and range noise combined in
@@ -48,7 +59,7 @@ estimate normals from noisy depth; that estimation is not modelled here.
   real partition is still protected in this scene.
 - The buffer protects real walls completely in this scene under both
   translation and the tested rotation, but the naive contradiction rate
-  is far worse than the pre-fix volume scoring suggested (49.4%, not
+  is far worse than the pre-fix volume scoring suggested (31.8%, not
   3.5%). Thin-wall confirmation improved with denser sampling under
   both settings.
 
@@ -56,12 +67,19 @@ estimate normals from noisy depth; that estimation is not modelled here.
 
 - 1,560 geometric voxels in the hallucinated wall box
   (20 x 3 x 26 at 0.10 m); 1,418 actually injected on day 1, because
-  142 voxels already held measured evidence (140 with positive hits at
-  or above threshold, plus weight-only voxels) and were excluded at
-  injection time (Lesson 1).
-- Day 2 real rays carved 1,170 (82.5%), logged as correction events;
-  248 fringe voxels remained, motivating primitive-level pruning once a
-  majority of a generated primitive is pierced.
+  142 voxels already held measured evidence and were excluded at
+  injection time (Lesson 1). The excluded composition is now printed
+  in the run log (audit M3): 140 with positive hits at or above the
+  1.0 threshold, 2 sub-threshold positive voxels (0 < occ_pos < 1.0,
+  grazing-only hits), and 0 weight-only voxels. (An earlier draft of
+  this section said "plus weight-only voxels"; that was wrong, because
+  the endpoint update always writes occ_pos and weight together, so a
+  weight-only voxel cannot arise in this pipeline.)
+- Day 2 real rays carved 1,170 (82.5%), counted as generated voxels
+  cleared (the correction-events counter counts unique voxels cleared,
+  not individual rays); 248 fringe voxels remained, motivating
+  primitive-level pruning once a majority of a generated primitive is
+  pierced.
 - 7 new measured positive hits sit inside the hallucinated volume,
   counted excluding pre-existing day-1 measurements. The 140
   pre-existing day-1 positive voxels inside the volume are reported
@@ -125,3 +143,38 @@ partition completely (0.0%) under translation and the tested rotation;
 real rays still delete generated geometry without the generated layer
 deleting measured geometry; occluded elements are still never reported
 absent.
+
+## Audit note: after the full code audit (2026-12-01, branch fix-audit-findings)
+
+The table above is the review-fix regeneration, kept as history. A
+full audit of the merged code then found and fixed: a TSDF update that
+never fused any signed distance (now real truncated signed distance
+fusion along each ray, with its own weight store); a box_bounds
+boundary rescue that also invented a voxel layer for boxes lying
+entirely below the grid (now rescued only when the box's face lies
+exactly on the boundary; inverted boxes raise); the contradiction
+ratio counting voxels where positive evidence still won (now requires
+neg > pos, like the negative ratio); a 5 cm minimum-range cutoff in
+ray casting that dropped near faces and all exit faces for rays
+starting inside a box (removed); generated-voxel accounting that only
+worked for a single injection (now per-volume and accumulative);
+endpoint weight uncapped per visit while occ_pos was capped (now the
+same capped increment); dead code (write-only support array, unused
+element category, an ineffective global random seed); and unpinned
+dependencies (now numpy==2.5.5, pytest==9.2.0, matching the reported
+environment). The test suite grew from 8 to 23 tests, including an
+end-to-end regression test that pins every headline number in this
+document.
+
+Regenerated result of the audit fixes: every headline number is
+identical to the review-fix regeneration except one.
+
+| Measure | Review-fix run | Audit-fix run |
+|---|---|---|
+| Q2 naive partition contradicted | 49.4% | 31.8% |
+
+The drop is the tightened contradiction definition alone: 31.8% of
+observed shell voxels now have negative evidence that both reaches
+the 2.0 threshold and beats the positive evidence on the same voxel.
+The buffered and rotational contradiction rates stay 0.0%, and no
+conclusion above changes direction.
