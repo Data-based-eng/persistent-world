@@ -1,0 +1,18 @@
+Q1 raw floorplan-anchored RMSE: 16.0 cm
+Q1 inter-walk repeatability (spread around per-marker mean): 13.8 cm
+Q1 skeleton-aligned RMSE: 7.2 cm  -> LoD floor ~ 14.4 cm
+Q2 naive: real partition falsely contradicted 3.5% of observed voxels | new wall support (pos|obs) 14.1% | removed hoarding carved evidence (neg|obs) 42.2%
+Q2 buffered+grazing-gated: real partition falsely contradicted 0.0% of observed voxels | new wall support (pos|obs) 23.1% | removed hoarding carved evidence (neg|obs) 32.0%
+Q3 generated voxels injected: 1701 | carved/deleted by day-2 real rays: 734 (43.2%) | still remaining: 967 | correction events logged: 734 | measured positive hits inside hallucinated volume: 47
+Q4 partition_wall: classified present (expected present) OK
+Q4 hoarding: classified absent (expected absent) OK
+Q4 new_office_wall: classified present (expected present) OK
+Q4 column_1: classified absent (expected present) MISMATCH
+Q4 column_2: classified present (expected present) OK
+Q4 mep_duct_1: classified present (expected present) OK
+Q4 closet_front_door: classified present (expected present) OK
+Q4 floor_slab: classified present (expected present) OK
+Q4 unobs_panel_1: classified unobserved (expected unobserved) OK
+Q4 unobs_pipe_2: classified unobserved (expected unobserved) OK
+Q4 score: 9 / 10 correct
+ALL TESTS DONE
