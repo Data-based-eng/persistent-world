@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "persistent-world-prototype"
-version = "0.1.0"
+version = "0.1.1"
 description = "Persistent-world prototype: the exp_persistent_world experiment module and its test suite"
 readme = "README.md"
 requires-python = ">=3.10"
