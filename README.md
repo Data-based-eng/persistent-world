@@ -41,3 +41,10 @@ fixes and the full code audit fixes, Python 3.13, NumPy 2.5.5).
   rays; the remaining fringe motivates primitive-level pruning.
 - Presence classification: 10/10, with zero false "absent" errors on occluded
   elements, under surface-shell scoring.
+
+## Documentation
+
+- [Agent guidance](./AGENTS.md)
+- [Changelog](./CHANGELOG.md)
+- [Documentation rules](./docs/DOCUMENTATION_RULES.md)
+- [Verified prototype results](./RESULTS.md)
