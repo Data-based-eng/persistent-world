@@ -8,6 +8,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- Fixed `last_integrate_status` on raising paths: it now records `error` when a call raises, instead of staying at `started`, and `completed` is recorded only at the actual end of a call, after the endpoint section has run.
+- Fixed the empty and all-nonfinite skip paths skipping validation: camera position, `pose_sigma`, and `grazing_deg` are validated before any skip, and `depth_sigmas` is validated against the raw ray count before the all-nonfinite skip.
+- Fixed an overflow warning from the distance norm on extreme finite hits; the norm now runs under errstate and the resulting infinite distance is excluded by the existing validity filter.
+- Fixed the requirements hash waiver and its test: the waiver now states the PEP 621 reason the `pyproject.toml` pins cannot carry hashes, and the pin parser in the test handles spaced and extras spellings.
+
+### Fixed
+
 - Fixed the recorded carve state going stale: `integrate_rays` resets `last_carve_rows` and `last_carve_truncated` at entry, records the call outcome in `last_integrate_status` on every exit path (empty input, no finite rays, no valid rays, completed), and issues at most one carve truncation warning per call.
 - Fixed scalar and generator inputs to the ray paths raising TypeError: they now raise a defined ValueError, and empty or all-nonfinite integration calls record their skip in `last_integrate_status` instead of returning silently.
 - Fixed overflow warnings on extreme coordinates in `world_to_idx` and in the count helpers, and fixed a one-dimensional point input raising AxisError: it now raises ValueError for a wrong shape.
