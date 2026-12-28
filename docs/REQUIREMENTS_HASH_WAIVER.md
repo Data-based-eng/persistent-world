@@ -12,6 +12,14 @@ repository, namely
   `docs/BUILD_BACKEND_WAIVER.md`, which records that the build-system
   mechanism has no hash field at all).
 
+For the `pyproject.toml` pins there is a further reason, stated
+plainly: project dependencies and optional dependencies in
+`pyproject.toml` are declared in the PEP 621 `[project]` table as
+PEP 508 requirement strings, which express a name and a version
+specifier and have no field for a hash, and the same is true of the
+PEP 518 build-system requires list. Hash pinning is therefore not
+expressible in `pyproject.toml` at all, for any dependency.
+
 Hash pinning is waived for these pins, for this reason. In pip's
 require-hashes mode, pip compares the artifact it downloads against
 the `--hash` values listed for that requirement and refuses the

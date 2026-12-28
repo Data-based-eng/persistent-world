@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 from exp_persistent_world import VoxelWorld, BoxElement, ray_box_intersect, B, ORIGIN, DIMS, new_world
 
@@ -485,6 +487,23 @@ def test_box_bounds_extremes_are_defined_without_warnings():
         assert all(int(a) <= int(b) for a, b in zip(i0, i1))
         assert all(0 <= int(v) <= d for v, d in zip(i1, w.dims))
 
+_PIN_RE = re.compile(r"([A-Za-z0-9_.-]+)(?:\[[A-Za-z0-9_,.\[\]-]*\])?\s*==\s*([A-Za-z0-9_.+-]+)")
+
+def _pins_from_text(text):
+    # Round 6: the parser accepts spaced spellings ("numpy == 2.5.5")
+    # and extras spellings ("pytest[dev] == 9.2.0") and normalizes
+    # both to the plain "name==version" form the waiver names.
+    import re as _re
+    out = set()
+    for name, version in _PIN_RE.findall(text):
+        out.add(f"{name}=={version}")
+    return out
+
+def test_pin_parser_spaced_and_extras_spellings():
+    assert _pins_from_text("numpy == 2.5.5") == {"numpy==2.5.5"}
+    assert _pins_from_text("pytest[dev,test]==9.2.0") == {"pytest==9.2.0"}
+    assert _pins_from_text('requires = ["setuptools==80.9.0", "wheel == 0.45.1"]') == {"setuptools==80.9.0", "wheel==0.45.1"}
+
 def test_requirements_hash_waiver_recorded():
     # Round 5: the test is tied to the actual pin files. Every
     # name==version pin found in requirements.txt and pyproject.toml
@@ -500,7 +519,7 @@ def test_requirements_hash_waiver_recorded():
     assert "waived" in text
     pins = set()
     for fname in ("requirements.txt", "pyproject.toml"):
-        pins |= set(re.findall(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+", (repo / fname).read_text()))
+        pins |= _pins_from_text((repo / fname).read_text())
     assert pins, "expected at least one pin in the pin files"
     for pin in sorted(pins):
         assert pin in text, f"pin {pin} from the pin files is not named in the waiver"
@@ -592,3 +611,46 @@ def test_extreme_inputs_no_overflow_warnings_and_1d_shape():
             _arange_count(np.float64(0.0), np.float64(1.0), np.float64(1e-320))
     with pytest.raises(ValueError, match="shape"):
         w.world_to_idx(np.array([1.0, 1.5, 1.5]))
+
+
+# --- External audit round 6 tests ---
+
+def test_status_error_on_raising_paths():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, pose_sigma=float("nan"))
+    assert w.last_integrate_status == "error"
+    # a raise deep in the call (TSDF cap) also records error
+    from exp_persistent_world import VoxelWorld
+    tiny = VoxelWorld(origin=np.zeros(3), dims=(30, 30, 30), voxel_size=1e-6, tsdf_trunc=0.3)
+    with pytest.raises(ValueError):
+        tiny.integrate_rays(cam, hits, normals, buffered=False)
+    assert tiny.last_integrate_status == "error"
+
+def test_skip_paths_still_validate():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    empty_h = np.zeros((0, 3)); empty_n = np.zeros((0, 3))
+    # empty input with a bad camera raises instead of skipping
+    with pytest.raises(ValueError, match="cam_pos"):
+        w.integrate_rays(np.array([np.nan, 0.0, 0.0]), empty_h, empty_n)
+    assert w.last_integrate_status == "error"
+    # empty input with a mismatched depth_sigmas raises
+    with pytest.raises(ValueError, match="depth_sigmas"):
+        w.integrate_rays(cam, empty_h, empty_n, depth_sigmas=np.array([0.02, 0.02]))
+    # all-nonfinite hits with an out-of-range depth value raises
+    # instead of reaching the no_finite_rays skip
+    with pytest.raises(ValueError, match="depth_sigmas"):
+        w.integrate_rays(cam, np.array([[np.nan, 1.5, 1.5]]), normals, depth_sigmas=np.array([99.0]))
+    # and a clean all-nonfinite call still records its skip
+    w.integrate_rays(cam, np.array([[np.nan, 1.5, 1.5]]), normals, depth_sigmas=np.array([0.02]), buffered=False)
+    assert w.last_integrate_status == "no_finite_rays"
+
+def test_extreme_finite_hit_no_norm_warning():
+    import warnings as _w
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    far = np.array([[1e308, 1.5, 1.5]])
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        w.integrate_rays(cam, far, normals, buffered=False)
+    # the infinite distance is excluded by the validity filter
+    assert w.last_integrate_status == "no_valid_rays"

@@ -245,6 +245,30 @@ class VoxelWorld:
         grazing_deg: float = 65.0,
         depth_sigmas: np.ndarray = None,
     ):
+        # Round 6: the public entry point owns the status on raising
+        # paths. The implementation records its own outcome on every
+        # return path; any exception it raises is recorded here as
+        # "error" before it propagates, so the status never sits at
+        # "started" after a failed call.
+        self.last_carve_rows = 0
+        self.last_carve_truncated = False
+        self.last_integrate_status = "started"
+        try:
+            self._integrate_rays_impl(cam_pos, hit_pts, hit_normals, pose_sigma, buffered, grazing_deg, depth_sigmas)
+        except Exception:
+            self.last_integrate_status = "error"
+            raise
+
+    def _integrate_rays_impl(
+        self,
+        cam_pos: np.ndarray,
+        hit_pts: np.ndarray,
+        hit_normals: np.ndarray,
+        pose_sigma: float = 0.20,
+        buffered: bool = True,
+        grazing_deg: float = 65.0,
+        depth_sigmas: np.ndarray = None,
+    ):
         # Round 5: the recorded state describes the most recent call
         # on every exit path. It is reset here, at entry, before any
         # return or raise, so an early-return or raising call never
@@ -252,6 +276,17 @@ class VoxelWorld:
         self.last_carve_rows = 0
         self.last_carve_truncated = False
         self.last_integrate_status = "started"
+        # Round 6: camera and scalar validation runs BEFORE the
+        # empty and all-nonfinite skip paths, so a skipped call has
+        # still had its camera, pose_sigma and grazing_deg checked;
+        # a bad value raises instead of being silently skipped.
+        cam_pos = np.asarray(cam_pos, dtype=np.float64)
+        if cam_pos.shape != (3,) or not np.isfinite(cam_pos).all():
+            raise ValueError("cam_pos must be a finite array of shape (3,)")
+        if not np.isfinite(pose_sigma) or not (0.0 <= float(pose_sigma) <= 10.0):
+            raise ValueError(f"pose_sigma must be finite and in [0, 10], got {pose_sigma}")
+        if not np.isfinite(grazing_deg) or not (0.0 <= float(grazing_deg) <= 90.0):
+            raise ValueError(f"grazing_deg must be finite and in [0, 90], got {grazing_deg}")
         # Finding 5: early return on empty input. Round 5: the skip
         # is recorded in last_integrate_status, not silent.
         if hit_pts is None:
@@ -262,6 +297,13 @@ class VoxelWorld:
         except TypeError:
             raise ValueError("hit_pts must be a sized sequence of (3,) points, not a scalar or generator")
         if n_hit == 0:
+            if depth_sigmas is not None:
+                try:
+                    n_sig0 = len(depth_sigmas)
+                except TypeError:
+                    raise ValueError("depth_sigmas must be a sized sequence with one value per ray, not a scalar or generator")
+                if n_sig0 != 0:
+                    raise ValueError(f"depth_sigmas length {n_sig0} does not match ray count 0")
             self.last_integrate_status = "empty_input"
             return
         # Round 3: the ray count cap is checked on the raw input
@@ -276,22 +318,29 @@ class VoxelWorld:
                 raise ValueError("hit_normals must be a sized sequence of (3,) normals, not a scalar or generator")
             if n_norm != n_hit:
                 raise ValueError("hit_pts and hit_normals must have the same length")
-        # Caps and finite filter (external audit MEDIUM and LOW):
-        # reject a non-finite camera, drop rays with non-finite hits or
-        # normals, and bound ray count and range before any work.
-        cam_pos = np.asarray(cam_pos, dtype=np.float64)
-        if cam_pos.shape != (3,) or not np.isfinite(cam_pos).all():
-            raise ValueError("cam_pos must be a finite array of shape (3,)")
-        if not np.isfinite(pose_sigma) or not (0.0 <= float(pose_sigma) <= 10.0):
-            raise ValueError(f"pose_sigma must be finite and in [0, 10], got {pose_sigma}")
-        if not np.isfinite(grazing_deg) or not (0.0 <= float(grazing_deg) <= 90.0):
-            raise ValueError(f"grazing_deg must be finite and in [0, 90], got {grazing_deg}")
         hit_pts = np.asarray(hit_pts, dtype=np.float64)
         hit_normals = np.asarray(hit_normals, dtype=np.float64)
         if hit_pts.ndim != 2 or hit_pts.shape[1] != 3 or hit_normals.shape != hit_pts.shape:
             raise ValueError("hit_pts and hit_normals must both have shape (N, 3)")
         if len(hit_pts) > MAX_RAYS_PER_CALL:
             raise ValueError(f"ray count {len(hit_pts)} exceeds cap {MAX_RAYS_PER_CALL}")
+        # Round 6: depth_sigmas is validated against the RAW ray
+        # count here, before the all-nonfinite skip below, so a
+        # skipped call has still had its depth input checked.
+        # (Round 4: raw length before conversion; round 5: scalar or
+        # generator is a defined ValueError, not a TypeError.)
+        if depth_sigmas is not None:
+            try:
+                n_sig = len(depth_sigmas)
+            except TypeError:
+                raise ValueError("depth_sigmas must be a sized sequence with one value per ray, not a scalar or generator")
+            if n_sig != len(hit_pts):
+                raise ValueError(f"depth_sigmas length {n_sig} does not match ray count {len(hit_pts)}")
+            depth_sigmas = np.asarray(depth_sigmas, dtype=np.float64)
+            if depth_sigmas.shape != (len(hit_pts),) or not np.isfinite(depth_sigmas).all():
+                raise ValueError("depth_sigmas must be finite with one value per ray")
+            if np.any(depth_sigmas < 0.0) or np.any(depth_sigmas > 10.0):
+                raise ValueError("depth_sigmas values must be in [0, 10]")
         finite = _finite_rows(hit_pts) & _finite_rows(hit_normals)
         if not np.any(finite):
             # Round 5: an all-nonfinite call is a recorded skip,
@@ -300,24 +349,13 @@ class VoxelWorld:
             return
         hit_pts, hit_normals = hit_pts[finite], hit_normals[finite]
         if depth_sigmas is not None:
-            # Round 4: the length check runs on the raw input BEFORE
-            # conversion, as with the ray count caps. Round 5: a
-            # scalar or generator has no length; that is a defined
-            # ValueError here, not a TypeError.
-            try:
-                n_sig = len(depth_sigmas)
-            except TypeError:
-                raise ValueError("depth_sigmas must be a sized sequence with one value per ray, not a scalar or generator")
-            if n_sig != len(finite):
-                raise ValueError(f"depth_sigmas length {n_sig} does not match ray count {len(finite)}")
-            depth_sigmas = np.asarray(depth_sigmas, dtype=np.float64)
-            if depth_sigmas.shape != finite.shape or not np.isfinite(depth_sigmas).all():
-                raise ValueError("depth_sigmas must be finite with one value per ray")
-            if np.any(depth_sigmas < 0.0) or np.any(depth_sigmas > 10.0):
-                raise ValueError("depth_sigmas values must be in [0, 10]")
             depth_sigmas = depth_sigmas[finite]
         vecs = hit_pts - cam_pos[None, :]
-        dists = np.linalg.norm(vecs, axis=1)
+        # Round 6: an extreme finite hit overflows the norm to
+        # infinity, which the valid filter below then excludes; the
+        # overflow RuntimeWarning is not part of the behaviour.
+        with np.errstate(over="ignore", invalid="ignore"):
+            dists = np.linalg.norm(vecs, axis=1)
         # Known prototype limitation (audit L5, stated in RESULTS.md):
         # hits within 0.25 m of the camera are discarded entirely,
         # endpoint included.
@@ -333,6 +371,7 @@ class VoxelWorld:
         else:
             depth_sigmas = np.full(len(dists), 0.02)
         if len(dists) == 0:
+            self.last_integrate_status = "no_valid_rays"
             return
         dirs = vecs / dists[:, None]
         # NOTE (finding 8): hit_normals here are ground-truth box normals
@@ -442,7 +481,6 @@ class VoxelWorld:
                         self.log_odds_cap, self.occ_neg[ix, iy, iz] + np.minimum(counts, 2.0)
                     )
 
-        self.last_integrate_status = "completed"
         # --- B. Endpoint measured evidence + TSDF update ---
         hit_idx = self.world_to_idx(hit_pts)
         m_h = self.in_bounds(hit_idx)
@@ -465,6 +503,9 @@ class VoxelWorld:
             if np.any(gen_ov):
                 self.gen_carved_events += int(gen_ov.sum())
                 self.gen_occ[ix[gen_ov], iy[gen_ov], iz[gen_ov]] = 0.0
+        # Round 6: "completed" is recorded only here, at the actual
+        # end of the call, after the endpoint section has run.
+        self.last_integrate_status = "completed"
 
 
 @dataclass
