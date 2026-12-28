@@ -1,8 +1,16 @@
 # Requirements hash pinning waiver
 
-The runtime dependency in `requirements.txt` is pinned by exact
-version: `numpy==2.5.5`. The development dependency in
-`pyproject.toml` is likewise pinned by exact version.
+Scope: this waiver covers every exact-version pin in this
+repository, namely
+
+- `requirements.txt`: `numpy==2.5.5` (runtime);
+- `pyproject.toml` project dependencies: `numpy==2.5.5` (runtime);
+- `pyproject.toml` optional `dev` and `test` dependencies:
+  `pytest==9.2.0`;
+- `pyproject.toml` build-system requirements: `setuptools==80.9.0`
+  and `wheel==0.45.1` (also covered by
+  `docs/BUILD_BACKEND_WAIVER.md`, which records that the build-system
+  mechanism has no hash field at all).
 
 Hash pinning is waived for `requirements.txt`, for this reason: pip
 verifies a hashed requirement only in require-hashes mode, and that

@@ -8,6 +8,16 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Added
 
+- Added visible carve truncation: `integrate_rays` now records `last_carve_rows` and `last_carve_truncated` on the world and issues a warning when the aggregate carve budget truncates a call. Rays are processed in input order, so when the budget binds the result depends on ray order; this is stated in the code and the changelog.
+
+### Fixed
+
+- Fixed the `world_to_idx` sentinel to capture not-a-number coordinates only; positive and negative infinity keep the per-axis saturation behaviour.
+- Fixed `depth_sigmas` so its length is checked on the raw input before array conversion.
+- Fixed the requirements hash waiver to name every pin it covers, including the `pyproject.toml` project, development, and build-system pins.
+
+### Added
+
 - Added an aggregate carve row cap and a rays-by-boxes product cap, with all count caps in the ray paths checked on the raw input length before any array conversion.
 - Added a requirements hash pinning waiver at `docs/REQUIREMENTS_HASH_WAIVER.md`.
 

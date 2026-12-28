@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple
@@ -97,21 +99,26 @@ class VoxelWorld:
         self.gen_occ = np.zeros(self.dims, dtype=np.float32)
         self.gen_carved_events: int = 0
         self.gen_initial_voxels: int = 0
+        self.last_carve_rows: int = 0
+        self.last_carve_truncated: bool = False
 
     def world_to_idx(self, pts: np.ndarray) -> np.ndarray:
         # Round 2: compute in float, then clip to the int32 range before
         # casting, so large coordinates saturate instead of overflowing
-        # int32 (which raised overflow warnings and wrapped). Non-finite
-        # coordinates saturate to the corresponding extreme.
+        # int32 (which raised overflow warnings and wrapped). Positive
+        # and negative infinity saturate per axis to the corresponding
+        # extreme; NaN is handled separately below.
         pts_arr = np.asarray(pts, dtype=np.float64)
         raw = np.floor((pts_arr - self.origin) / self.voxel_size)
         lo, hi = np.iinfo(np.int32).min, np.iinfo(np.int32).max
         raw = np.nan_to_num(raw, nan=0.0, posinf=float(hi), neginf=float(lo))
         idx = np.clip(raw, lo, hi).astype(np.int32)
-        # Round 3: a NaN coordinate must not map to in-bounds index 0.
-        # Any point with a NaN coordinate gets the sentinel on every
-        # axis, which in_bounds always rejects.
-        nan_rows = ~np.isfinite(pts_arr).all(axis=1)
+        # Round 3, narrowed in round 4: a NaN coordinate must not map
+        # to in-bounds index 0. Any point with a NaN coordinate gets
+        # the sentinel on every axis, which in_bounds always rejects.
+        # The mask is NaN only: positive and negative infinity keep
+        # the per-axis saturation above and are NOT sentinel rows.
+        nan_rows = np.isnan(pts_arr).any(axis=1)
         if np.any(nan_rows):
             idx[nan_rows, :] = NAN_IDX_SENTINEL
         return idx
@@ -255,6 +262,10 @@ class VoxelWorld:
             return
         hit_pts, hit_normals = hit_pts[finite], hit_normals[finite]
         if depth_sigmas is not None:
+            # Round 4: the length check runs on the raw input BEFORE
+            # conversion, as with the ray count caps.
+            if len(depth_sigmas) != len(finite):
+                raise ValueError(f"depth_sigmas length {len(depth_sigmas)} does not match ray count {len(finite)}")
             depth_sigmas = np.asarray(depth_sigmas, dtype=np.float64)
             if depth_sigmas.shape != finite.shape or not np.isfinite(depth_sigmas).all():
                 raise ValueError("depth_sigmas must be finite with one value per ray")
@@ -322,7 +333,16 @@ class VoxelWorld:
         # Known prototype limitation (audit L5, stated in RESULTS.md):
         # carving point-samples the ray at 0.8 voxel steps, so a ray
         # clipping a voxel corner with a shorter chord can skip it.
+        # Carve truncation semantics (round 4): rays are processed in
+        # input order against the aggregate budget. When the budget
+        # runs out, the current ray is carved only up to the remaining
+        # budget and later rays are not carved at all in this call;
+        # the result therefore depends on ray order when the budget
+        # binds. Truncation is not silent: last_carve_truncated is set
+        # and a UserWarning is issued.
         carve_budget = MAX_CARVE_ROWS_TOTAL
+        self.last_carve_rows = 0
+        self.last_carve_truncated = False
         carve_mask = non_grazing if buffered else np.ones(len(dists), dtype=bool)
         carve_ends = dists - margins
         active_c = np.where(carve_mask & (carve_ends > 0.25))[0]
@@ -336,12 +356,19 @@ class VoxelWorld:
                 # call. Per-ray caps alone allowed 100k rays x 2000
                 # steps = 200M rows (about 2.4 GB); the total is now
                 # capped and later rays are skipped once it is spent.
-                if carve_budget <= 0:
-                    break
-                n_steps = _count_capped(0.25, float(carve_ends[r]), step, min(MAX_CARVE_STEPS_PER_RAY, carve_budget))
-                if n_steps <= 0:
+                full_steps = _count_capped(0.25, float(carve_ends[r]), step, MAX_CARVE_STEPS_PER_RAY)
+                if full_steps <= 0:
                     continue
+                if carve_budget <= 0:
+                    self.last_carve_truncated = True
+                    warnings.warn("carve truncated: aggregate row budget MAX_CARVE_ROWS_TOTAL exhausted; remaining rays in this call are not carved (rays are processed in input order)", UserWarning, stacklevel=2)
+                    break
+                n_steps = min(full_steps, carve_budget)
+                if n_steps < full_steps:
+                    self.last_carve_truncated = True
+                    warnings.warn("carve truncated: aggregate row budget MAX_CARVE_ROWS_TOTAL reached; this ray is carved only up to the remaining budget and later rays are not carved (rays are processed in input order)", UserWarning, stacklevel=2)
                 carve_budget -= n_steps
+                self.last_carve_rows += n_steps
                 pts = cam_pos[None, :] + (0.25 + step * np.arange(n_steps))[:, None] * dirs[r][None, :]
                 if len(pts) == 0:
                     continue
