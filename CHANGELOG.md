@@ -6,6 +6,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the recorded carve state going stale: `integrate_rays` resets `last_carve_rows` and `last_carve_truncated` at entry, records the call outcome in `last_integrate_status` on every exit path (empty input, no finite rays, no valid rays, completed), and issues at most one carve truncation warning per call.
+- Fixed scalar and generator inputs to the ray paths raising TypeError: they now raise a defined ValueError, and empty or all-nonfinite integration calls record their skip in `last_integrate_status` instead of returning silently.
+- Fixed overflow warnings on extreme coordinates in `world_to_idx` and in the count helpers, and fixed a one-dimensional point input raising AxisError: it now raises ValueError for a wrong shape.
+- Fixed the requirements hash waiver wording to describe pip's require-hashes checking precisely, and tied the waiver test to the pins actually present in `requirements.txt` and `pyproject.toml`.
+
 ### Added
 
 - Added visible carve truncation: `integrate_rays` now records `last_carve_rows` and `last_carve_truncated` on the world and issues a warning when the aggregate carve budget truncates a call. Rays are processed in input order, so when the budget binds the result depends on ray order; this is stated in the code and the changelog.

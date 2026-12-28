@@ -433,8 +433,8 @@ def test_arange_count_extreme_ratio_is_value_error_not_overflow():
 def test_aggregate_carve_cap_bounds_total_rows(monkeypatch):
     # Round 4 strengthening: this test can fail on rows. The budget
     # is patched down to 1500 rows. Two distinct long rays need
-    # about 1043 rows each, so the first ray is carved in full, the
-    # second only up to the remaining 457 rows (about 3.9 m), and
+    # 1094 rows each, so the first ray is carved in full, the
+    # second only up to the remaining 406 rows (about 3.3 m), and
     # last_carve_rows reports exactly the budget. Without the
     # aggregate cap the second ray would be carved to its end and
     # last_carve_rows would exceed the budget.
@@ -486,16 +486,24 @@ def test_box_bounds_extremes_are_defined_without_warnings():
         assert all(0 <= int(v) <= d for v, d in zip(i1, w.dims))
 
 def test_requirements_hash_waiver_recorded():
-    import pathlib
-    waiver = pathlib.Path(__file__).with_name("docs") / "REQUIREMENTS_HASH_WAIVER.md"
-    # tests run from the repository root; the waiver lives in docs/
+    # Round 5: the test is tied to the actual pin files. Every
+    # name==version pin found in requirements.txt and pyproject.toml
+    # must be named in the waiver; if a pin changes and the waiver
+    # is not updated, this test fails.
+    import pathlib, re
+    repo = pathlib.Path(__file__).parent
+    waiver = repo / "docs" / "REQUIREMENTS_HASH_WAIVER.md"
     if not waiver.exists():
         waiver = pathlib.Path("docs/REQUIREMENTS_HASH_WAIVER.md")
+        repo = pathlib.Path(".")
     text = waiver.read_text()
-    assert "waived" in text and "numpy==2.5.5" in text
-    # round 4: the waiver scope names the pyproject pins as well
-    assert "pytest==9.2.0" in text
-    assert "setuptools==80.9.0" in text and "wheel==0.45.1" in text
+    assert "waived" in text
+    pins = set()
+    for fname in ("requirements.txt", "pyproject.toml"):
+        pins |= set(re.findall(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+", (repo / fname).read_text()))
+    assert pins, "expected at least one pin in the pin files"
+    for pin in sorted(pins):
+        assert pin in text, f"pin {pin} from the pin files is not named in the waiver"
 
 
 # --- External audit round 4 tests ---
@@ -513,3 +521,74 @@ def test_carve_no_truncation_records_clean_state():
     w.integrate_rays(cam, hits, normals, buffered=False)
     assert w.last_carve_truncated is False
     assert 0 < w.last_carve_rows <= 2000
+
+
+# --- External audit round 5 tests ---
+
+def new_world_big():
+    from exp_persistent_world import VoxelWorld
+    return VoxelWorld(origin=np.zeros(3), dims=(1000, 40, 40), voxel_size=0.01, tsdf_trunc=0.05)
+
+def test_carve_state_reset_on_early_return_and_raise(monkeypatch):
+    import exp_persistent_world as mod
+    monkeypatch.setattr(mod, "MAX_CARVE_ROWS_TOTAL", 1500)
+    w = new_world_big()
+    cam = np.array([0.0, 0.05, 0.05])
+    hits = np.array([[9.0, 0.05, 0.05], [9.0, 0.25, 0.05]])
+    normals = np.array([[-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
+    with pytest.warns(UserWarning):
+        w.integrate_rays(cam, hits, normals, buffered=False)
+    assert w.last_carve_truncated is True and w.last_carve_rows == 1500
+    # an empty call must not leave the stale truncated state behind
+    w.integrate_rays(cam, np.zeros((0, 3)), np.zeros((0, 3)), buffered=False)
+    assert w.last_carve_truncated is False and w.last_carve_rows == 0
+    assert w.last_integrate_status == "empty_input"
+    # a raising call also resets the state at entry
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, pose_sigma=float("nan"))
+    assert w.last_carve_truncated is False and w.last_carve_rows == 0
+
+def test_single_carve_warning_when_partial_then_exhausted(monkeypatch):
+    import warnings as _w
+    import exp_persistent_world as mod
+    monkeypatch.setattr(mod, "MAX_CARVE_ROWS_TOTAL", 1500)
+    w = new_world_big()
+    cam = np.array([0.0, 0.05, 0.05])
+    # three rays: first full (1094), second partial (406, warns),
+    # third would hit the exhausted budget (must not warn again)
+    hits = np.array([[9.0, 0.05, 0.05], [9.0, 0.25, 0.05], [9.0, 0.45, 0.05]])
+    normals = np.array([[-1.0, 0.0, 0.0]] * 3)
+    with _w.catch_warnings(record=True) as rec:
+        _w.simplefilter("always")
+        w.integrate_rays(cam, hits, normals, buffered=False)
+    carve_warns = [r for r in rec if "carve truncated" in str(r.message)]
+    assert len(carve_warns) == 1
+    assert w.last_carve_truncated is True and w.last_carve_rows == 1500
+
+def test_depth_scalar_and_generator_inputs_are_value_errors():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    with pytest.raises(ValueError, match="depth_sigmas"):
+        w.integrate_rays(cam, hits, normals, depth_sigmas=0.02)
+    with pytest.raises(ValueError, match="depth_sigmas"):
+        w.integrate_rays(cam, hits, normals, depth_sigmas=(x for x in (0.02,)))
+    with pytest.raises(ValueError, match="hit_pts"):
+        w.integrate_rays(cam, (x for x in hits), normals)
+    # all-nonfinite hits: recorded skip, not silent
+    w.integrate_rays(cam, np.array([[np.nan, 1.5, 1.5]]), normals, buffered=False)
+    assert w.last_integrate_status == "no_finite_rays"
+    # a completed call records its status
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    assert w.last_integrate_status == "completed"
+
+def test_extreme_inputs_no_overflow_warnings_and_1d_shape():
+    import warnings as _w
+    w = new_world()
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        idx = w.world_to_idx(np.array([[1e308, -1e308, 0.05]]))
+        assert int(idx[0, 0]) == np.iinfo(np.int32).max
+        from exp_persistent_world import _arange_count
+        with pytest.raises(ValueError):
+            _arange_count(np.float64(0.0), np.float64(1.0), np.float64(1e-320))
+    with pytest.raises(ValueError, match="shape"):
+        w.world_to_idx(np.array([1.0, 1.5, 1.5]))
