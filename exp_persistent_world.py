@@ -13,6 +13,9 @@ MAX_CARVE_STEPS_PER_RAY = 2000
 MAX_TSDF_OFFSETS = 128
 MAX_TSDF_SAMPLES = 2_000_000    # cap on rays x TSDF offsets per call
 MAX_BOXES = 10_000
+MAX_CARVE_ROWS_TOTAL = 1_000_000   # aggregate cap on carve sample rows per call
+MAX_RAY_BOX_PAIRS = 5_000_000      # cap on rays x boxes per intersection call
+NAN_IDX_SENTINEL = -2147483648     # int32 minimum: world_to_idx result for NaN
 
 
 def _arange_count(start, stop, step):
@@ -22,7 +25,27 @@ def _arange_count(start, stop, step):
         raise ValueError("step must be > 0")
     if stop <= start:
         return 0
-    return int(np.ceil((stop - start) / step))
+    # Round 3: an extreme ratio overflows float or int conversion.
+    # Report it as ValueError, consistent with the other validation,
+    # never as OverflowError.
+    ratio = (stop - start) / step
+    if not np.isfinite(ratio) or ratio > 9.0e18:
+        raise ValueError(f"arange count for ({start}, {stop}, {step}) exceeds the representable range")
+    return int(np.ceil(ratio))
+
+
+def _count_capped(start, stop, step, cap):
+    """Count of arange values, truncated at cap, computed without
+    allocating and without overflow: an infinite or huge ratio
+    simply returns the cap."""
+    if step <= 0:
+        raise ValueError("step must be > 0")
+    if stop <= start:
+        return 0
+    ratio = (stop - start) / step
+    if not np.isfinite(ratio) or ratio > cap:
+        return int(cap)
+    return min(int(np.ceil(ratio)), int(cap))
 
 
 def _finite_rows(arr):
@@ -55,7 +78,9 @@ class VoxelWorld:
                 raise ValueError(f"dims entry {d} exceeds per-axis cap {MAX_DIM_PER_AXIS}")
             dims.append(int(d))
         self.dims = tuple(dims)
-        total = int(np.prod(self.dims))
+        total = 1
+        for _d in self.dims:
+            total *= int(_d)
         if total > MAX_VOXELS:
             raise ValueError(f"voxel grid of {total} voxels exceeds cap {MAX_VOXELS}")
         for name, value in (("voxel_size", self.voxel_size), ("max_weight", self.max_weight),
@@ -78,10 +103,18 @@ class VoxelWorld:
         # casting, so large coordinates saturate instead of overflowing
         # int32 (which raised overflow warnings and wrapped). Non-finite
         # coordinates saturate to the corresponding extreme.
-        raw = np.floor((np.asarray(pts, dtype=np.float64) - self.origin) / self.voxel_size)
+        pts_arr = np.asarray(pts, dtype=np.float64)
+        raw = np.floor((pts_arr - self.origin) / self.voxel_size)
         lo, hi = np.iinfo(np.int32).min, np.iinfo(np.int32).max
         raw = np.nan_to_num(raw, nan=0.0, posinf=float(hi), neginf=float(lo))
-        return np.clip(raw, lo, hi).astype(np.int32)
+        idx = np.clip(raw, lo, hi).astype(np.int32)
+        # Round 3: a NaN coordinate must not map to in-bounds index 0.
+        # Any point with a NaN coordinate gets the sentinel on every
+        # axis, which in_bounds always rejects.
+        nan_rows = ~np.isfinite(pts_arr).all(axis=1)
+        if np.any(nan_rows):
+            idx[nan_rows, :] = NAN_IDX_SENTINEL
+        return idx
 
     def box_bounds(self, bmin: np.ndarray, bmax: np.ndarray):
         """Half-open voxel bounds [i0, i1) covering [bmin, bmax].
@@ -97,8 +130,19 @@ class VoxelWorld:
             raise ValueError("box bounds must be finite arrays of shape (3,)")
         if np.any(bmax < bmin):
             raise ValueError(f"inverted box: bmin {bmin} above bmax {bmax}")
-        i0 = np.floor((bmin - self.origin) / self.voxel_size + 1e-9).astype(np.int64)
-        i1 = np.ceil((bmax - self.origin) / self.voxel_size - 1e-9).astype(np.int64)
+        # Round 3: clip in the float domain, per axis to [-1, dim + 1],
+        # before any integer cast, so extreme coordinates or a tiny
+        # voxel size (ratios up to infinity) have defined behaviour
+        # with no overflow warning: the result is the same clipped
+        # bounds the integer clip below would produce for finite cases.
+        dims_f = np.array(self.dims, dtype=np.float64)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            raw0 = np.floor((bmin - self.origin) / self.voxel_size + 1e-9)
+            raw1 = np.ceil((bmax - self.origin) / self.voxel_size - 1e-9)
+        raw0 = np.clip(np.nan_to_num(raw0, nan=0.0, posinf=1.0e18, neginf=-1.0e18), -1.0, dims_f + 1.0)
+        raw1 = np.clip(np.nan_to_num(raw1, nan=0.0, posinf=1.0e18, neginf=-1.0e18), -1.0, dims_f + 1.0)
+        i0 = raw0.astype(np.int64)
+        i1 = raw1.astype(np.int64)
         i1 = np.maximum(i1, i0 + 1)
         i0 = np.clip(i0, 0, np.array(self.dims, dtype=np.int64))
         i1 = np.clip(i1, 0, np.array(self.dims, dtype=np.int64))
@@ -113,7 +157,9 @@ class VoxelWorld:
         collapsed = i1 <= i0
         if np.any(collapsed):
             dims_arr = np.array(self.dims, dtype=np.int64)
-            face = (bmax - self.origin) / self.voxel_size
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                face = (bmax - self.origin) / self.voxel_size
+            face = np.clip(np.nan_to_num(face, nan=0.0, posinf=1.0e18, neginf=-1.0e18), -1.0, np.array(self.dims, dtype=np.float64) + 1.0)
             rescue = collapsed & (np.abs(face - i0) <= 1e-6) & (i0 < dims_arr)
             i1 = np.where(rescue, np.minimum(dims_arr, i0 + 1), i1)
         return i0, i1
@@ -181,6 +227,13 @@ class VoxelWorld:
         # Finding 5: early return on empty input
         if hit_pts is None or len(hit_pts) == 0:
             return
+        # Round 3: the ray count cap is checked on the raw input
+        # length BEFORE any array conversion, so an oversized input
+        # is rejected without allocating its converted form first.
+        if len(hit_pts) > MAX_RAYS_PER_CALL:
+            raise ValueError(f"ray count {len(hit_pts)} exceeds cap {MAX_RAYS_PER_CALL}")
+        if hit_normals is not None and len(hit_normals) != len(hit_pts):
+            raise ValueError("hit_pts and hit_normals must have the same length")
         # Caps and finite filter (external audit MEDIUM and LOW):
         # reject a non-finite camera, drop rays with non-finite hits or
         # normals, and bound ray count and range before any work.
@@ -269,6 +322,7 @@ class VoxelWorld:
         # Known prototype limitation (audit L5, stated in RESULTS.md):
         # carving point-samples the ray at 0.8 voxel steps, so a ray
         # clipping a voxel corner with a shorter chord can skip it.
+        carve_budget = MAX_CARVE_ROWS_TOTAL
         carve_mask = non_grazing if buffered else np.ones(len(dists), dtype=bool)
         carve_ends = dists - margins
         active_c = np.where(carve_mask & (carve_ends > 0.25))[0]
@@ -278,9 +332,16 @@ class VoxelWorld:
                 # Round 2: count steps arithmetically, cap the count,
                 # then allocate only the capped range. The previous
                 # code allocated the full arange and sliced it after.
-                n_steps = min(_arange_count(0.25, float(carve_ends[r]), step), MAX_CARVE_STEPS_PER_RAY)
+                # Round 3: aggregate budget across all rays in this
+                # call. Per-ray caps alone allowed 100k rays x 2000
+                # steps = 200M rows (about 2.4 GB); the total is now
+                # capped and later rays are skipped once it is spent.
+                if carve_budget <= 0:
+                    break
+                n_steps = _count_capped(0.25, float(carve_ends[r]), step, min(MAX_CARVE_STEPS_PER_RAY, carve_budget))
                 if n_steps <= 0:
                     continue
+                carve_budget -= n_steps
                 pts = cam_pos[None, :] + (0.25 + step * np.arange(n_steps))[:, None] * dirs[r][None, :]
                 if len(pts) == 0:
                     continue
@@ -356,14 +417,20 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
     Audit L1: there is no minimum-range cutoff. A ray entering a box
     any positive distance away hits its entry face, and a ray starting
     inside a box hits its exit face (with the exit face's normal)."""
+    # Round 3: count caps and the rays x boxes product cap are checked
+    # on the raw input lengths BEFORE any array conversion, so an
+    # oversized input is rejected without allocating its converted
+    # form, and the intersection loops' total work is bounded.
     if len(boxes) > MAX_BOXES:
         raise ValueError(f"box count {len(boxes)} exceeds cap {MAX_BOXES}")
+    if len(dirs) > MAX_RAYS_PER_CALL:
+        raise ValueError(f"ray count {len(dirs)} exceeds cap {MAX_RAYS_PER_CALL}")
+    if len(dirs) * len(boxes) > MAX_RAY_BOX_PAIRS:
+        raise ValueError(f"rays x boxes product {len(dirs) * len(boxes)} exceeds cap {MAX_RAY_BOX_PAIRS}")
     active = [b for b in boxes if day in b.present_days]
     dirs = np.asarray(dirs, dtype=np.float64)
     if dirs.ndim != 2 or dirs.shape[1] != 3:
         raise ValueError("dirs must have shape (N, 3)")
-    if len(dirs) > MAX_RAYS_PER_CALL:
-        raise ValueError(f"ray count {len(dirs)} exceeds cap {MAX_RAYS_PER_CALL}")
     origin_arr = np.asarray(origin, dtype=np.float64)
     if origin_arr.shape != (3,) or not np.isfinite(origin_arr).all():
         raise ValueError("origin must be a finite array of shape (3,)")
