@@ -1,55 +1,59 @@
-# WorkersCompAI agent guide
+# persistent-world agent guide
 
 ## Project overview for agents
 
-WorkersCompAI is a Python package for workers' compensation claim document processing. The package provides attestation narrative tooling, a summary evaluation framework, and shared scripts for optical character recognition, portable document format conversion, image transforms, summary prompting, and summarization with an OpenAI integration.
+persistent-world is a single-file Python prototype for multi-frame fusion into a persistent voxel world. It tests four claims about comparing 360-degree construction walks over time: cross-visit marker repeatability, protection of thin walls during free-space carving, deletion of generated geometry by measured rays, and presence classification for occluded elements.
 
 - Language: Python, `requires-python = ">=3.10"` in `pyproject.toml`.
-- Packaging: setuptools, configured in `pyproject.toml`. The declared packages are `WorkersCompAI`, `WorkersCompAI.evals`, and `WorkersCompAI.scripts`.
-- Primary package entry points: `WorkersCompAI/Attest_2_Narrative.py`, `WorkersCompAI/Attest_2_Narrative_Evaluator.py`, the modules under `WorkersCompAI/evals/`, and the modules under `WorkersCompAI/scripts/`.
-- Graphical interface modules are stored under `gui/`. A static landing page is stored in `index.html`.
+- Packaging: setuptools, configured in `pyproject.toml`, with the build backend pinned to `setuptools==80.9.0` and `wheel==0.45.1`.
+- Primary module: `exp_persistent_world.py`, which contains the `VoxelWorld` voxel grid with truncated signed distance function fusion, free-space carving and occupancy evidence, the box ray intersector, the 360-degree direction sampler, and the four experiment questions.
+- There is no server, no network access, and no file input or output in the prototype.
 
 ## Build, test, and verification commands
 
-Install the package in editable mode:
+Install the runtime dependencies:
 
 ```bash
-python -m pip install -e .
+python -m pip install -r requirements.txt
 ```
 
-Install the test extra and run the automated test suite:
+Install the development extra and run the automated test suite:
 
 ```bash
-python -m pip install -e ".[test]"
-python -m pytest tests/
+python -m pip install -e ".[dev]"
+python -m pytest -v
+```
+
+Run the experiment:
+
+```bash
+python exp_persistent_world.py
 ```
 
 No linter is configured. No formatter is configured. No type checker is configured. No continuous integration workflow is configured.
 
 ## Repository structure
 
-- `WorkersCompAI/`: the installable package, including the `evals/` evaluation framework and the `scripts/` shared scripts subpackage.
-- `gui/`: graphical interface modules, organized by tab.
-- `tests/`: the automated test suite (`test_scripts.py`, `test_summary_repair.py`).
-- `data/`: data model code. The `data/` path is also listed in `.gitignore` for record files.
-- `assets/`: image assets used by the landing page and the documentation.
-- `archive/`, `versions/`: earlier application versions, retained as reference code and listed in `.gitignore`.
+- `exp_persistent_world.py`: the single-file experiment module.
+- `test_exp_persistent_world.py`: the automated test suite for the experiment module.
+- `README.md`: project overview, installation, usage, and headline results.
+- `RESULTS.md`: verified prototype results.
+- `run1.log`: recorded output of a verified experiment run.
 - `docs/`: project documentation, including the documentation ruleset.
-- `pyproject.toml`: package metadata, dependencies, and optional dependency groups (`test`, `evals`, `gui`).
-- `requirements.txt`: the full dependency list for the evaluation and graphical interface tooling.
-- `index.html`: the static landing page.
+- `pyproject.toml`: package metadata, runtime dependencies, and the development extra.
+- `requirements.txt`: the runtime dependency list (NumPy only; test tooling lives in the development extra).
 
 ## Code style and conventions
 
-- Python modules in the package use snake_case file names, with the exception of the two attestation modules, which use PascalCase file names.
-- Configuration is loaded from environment variables through `python-dotenv`; the summarizer requires the `OPENAI_API_KEY` environment variable.
+- Python code uses snake_case file and function names, matching the experiment module.
+- Resource use is capped: voxel grid size, rays per call, sample direction count, ray range, and carving steps per ray all have explicit maximum values in `exp_persistent_world.py`.
+- Non-finite inputs are filtered or rejected, and shape and configuration values are validated at construction.
 - No automated code style enforcement is configured, so style consistency is maintained by matching the surrounding module.
 
 ## Boundaries and prohibitions
 
 - Agents MUST comply with [the documentation rules](./docs/DOCUMENTATION_RULES.md).
-- Agents MUST NOT commit secrets, credentials, or `.env` files. The `.env` path is listed in `.gitignore`.
-- Agents MUST NOT commit identified medical records or claimant data. Record files under `data/` are listed in `.gitignore`.
+- Agents MUST NOT commit secrets, credentials, or `.env` files. Secret patterns are listed in `.gitignore`.
 - Agents MUST NOT add documentation that contains personal names, personal infrastructure references, informal status records, or collaboration history, as defined in [the documentation rules](./docs/DOCUMENTATION_RULES.md).
 - Change history MUST be recorded only in [the changelog](./CHANGELOG.md).
 

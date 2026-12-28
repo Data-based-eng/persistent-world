@@ -273,3 +273,64 @@ def test_q1_to_q4_end_to_end_regression(capsys):
     assert "excluded at injection: 142 (140 at/above threshold, 2 sub-threshold positive, 0 weight-only)" in out
     assert "Q4 score: 10 / 10 correct" in out
     assert "MISMATCH" not in out
+
+
+# --- External audit tests: caps, validation, finite filter ---
+
+def test_voxel_world_rejects_oversized_grid():
+    with pytest.raises(ValueError):
+        VoxelWorld(origin=np.zeros(3), dims=(2000, 2000, 2000))
+
+def test_voxel_world_rejects_zero_voxel_size():
+    with pytest.raises(ValueError):
+        VoxelWorld(origin=np.zeros(3), dims=(10, 10, 10), voxel_size=0.0)
+
+def test_voxel_world_rejects_nonfinite_origin():
+    with pytest.raises(ValueError):
+        VoxelWorld(origin=np.array([0.0, np.nan, 0.0]), dims=(10, 10, 10))
+
+def test_integrate_rays_filters_nonfinite_hits():
+    w = new_world()
+    cam = np.array([0.0, 1.5, 1.5])
+    hits = np.array([[2.0, 1.5, 1.5], [np.inf, 1.5, 1.5], [np.nan, 1.5, 1.5]])
+    normals = np.tile(np.array([[-1.0, 0.0, 0.0]]), (3, 1))
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    v = tuple(w.world_to_idx(np.array([[2.0, 1.5, 1.5]]))[0])
+    assert float(w.occ_pos[v]) > 0
+    assert np.isfinite(w.occ_pos).all() and np.isfinite(w.tsdf).all()
+
+def test_integrate_rays_rejects_too_many_rays():
+    from exp_persistent_world import MAX_RAYS_PER_CALL
+    w = new_world()
+    cam = np.array([0.0, 1.5, 1.5])
+    hits = np.tile(np.array([[2.0, 1.5, 1.5]]), (MAX_RAYS_PER_CALL + 1, 1))
+    normals = np.tile(np.array([[-1.0, 0.0, 0.0]]), (MAX_RAYS_PER_CALL + 1, 1))
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, buffered=False)
+
+def test_integrate_rays_ignores_beyond_max_range():
+    from exp_persistent_world import MAX_RAY_RANGE_M
+    w = new_world()
+    cam = np.array([0.0, 1.5, 1.5])
+    hits = np.array([[cam[0] + MAX_RAY_RANGE_M + 10.0, 1.5, 1.5]])
+    normals = np.array([[-1.0, 0.0, 0.0]])
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    assert int((w.occ_pos > 0).sum()) == 0
+
+def test_sample_360_dirs_rejects_oversized_count():
+    from exp_persistent_world import sample_360_dirs
+    with pytest.raises(ValueError):
+        sample_360_dirs(n_az=1000, n_el=1000)
+
+def test_ray_box_intersect_filters_nonfinite_dirs():
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    origin = np.array([0.0, 1.5, 1.0])
+    dirs = np.array([[1.0, 0.0, 0.0], [np.nan, 0.0, 0.0]])
+    hits, normals, d, t = ray_box_intersect(origin, dirs, [box], 1)
+    assert len(hits) == 1
+
+def test_box_element_rejects_inverted_and_nonfinite():
+    with pytest.raises(ValueError):
+        B("bad", (2.0, 0.0, 0.0), (1.0, 1.0, 1.0), (1,))
+    with pytest.raises(ValueError):
+        B("bad2", (0.0, 0.0, np.inf), (1.0, 1.0, 1.0), (1,))
