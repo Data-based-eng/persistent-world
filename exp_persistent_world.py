@@ -10,6 +10,19 @@ MAX_RAYS_PER_CALL = 100_000
 MAX_SAMPLE_DIRECTIONS = 100_000
 MAX_RAY_RANGE_M = 50.0           # maximum range considered for any ray
 MAX_CARVE_STEPS_PER_RAY = 2000
+MAX_TSDF_OFFSETS = 128
+MAX_TSDF_SAMPLES = 2_000_000    # cap on rays x TSDF offsets per call
+MAX_BOXES = 10_000
+
+
+def _arange_count(start, stop, step):
+    """Number of values np.arange(start, stop, step) would produce,
+    computed arithmetically so a count can be capped before allocating."""
+    if step <= 0:
+        raise ValueError("step must be > 0")
+    if stop <= start:
+        return 0
+    return int(np.ceil((stop - start) / step))
 
 
 def _finite_rows(arr):
@@ -61,7 +74,14 @@ class VoxelWorld:
         self.gen_initial_voxels: int = 0
 
     def world_to_idx(self, pts: np.ndarray) -> np.ndarray:
-        return np.floor((pts - self.origin) / self.voxel_size).astype(np.int32)
+        # Round 2: compute in float, then clip to the int32 range before
+        # casting, so large coordinates saturate instead of overflowing
+        # int32 (which raised overflow warnings and wrapped). Non-finite
+        # coordinates saturate to the corresponding extreme.
+        raw = np.floor((np.asarray(pts, dtype=np.float64) - self.origin) / self.voxel_size)
+        lo, hi = np.iinfo(np.int32).min, np.iinfo(np.int32).max
+        raw = np.nan_to_num(raw, nan=0.0, posinf=float(hi), neginf=float(lo))
+        return np.clip(raw, lo, hi).astype(np.int32)
 
     def box_bounds(self, bmin: np.ndarray, bmax: np.ndarray):
         """Half-open voxel bounds [i0, i1) covering [bmin, bmax].
@@ -167,6 +187,10 @@ class VoxelWorld:
         cam_pos = np.asarray(cam_pos, dtype=np.float64)
         if cam_pos.shape != (3,) or not np.isfinite(cam_pos).all():
             raise ValueError("cam_pos must be a finite array of shape (3,)")
+        if not np.isfinite(pose_sigma) or not (0.0 <= float(pose_sigma) <= 10.0):
+            raise ValueError(f"pose_sigma must be finite and in [0, 10], got {pose_sigma}")
+        if not np.isfinite(grazing_deg) or not (0.0 <= float(grazing_deg) <= 90.0):
+            raise ValueError(f"grazing_deg must be finite and in [0, 90], got {grazing_deg}")
         hit_pts = np.asarray(hit_pts, dtype=np.float64)
         hit_normals = np.asarray(hit_normals, dtype=np.float64)
         if hit_pts.ndim != 2 or hit_pts.shape[1] != 3 or hit_normals.shape != hit_pts.shape:
@@ -181,6 +205,8 @@ class VoxelWorld:
             depth_sigmas = np.asarray(depth_sigmas, dtype=np.float64)
             if depth_sigmas.shape != finite.shape or not np.isfinite(depth_sigmas).all():
                 raise ValueError("depth_sigmas must be finite with one value per ray")
+            if np.any(depth_sigmas < 0.0) or np.any(depth_sigmas > 10.0):
+                raise ValueError("depth_sigmas values must be in [0, 10]")
             depth_sigmas = depth_sigmas[finite]
         vecs = hit_pts - cam_pos[None, :]
         dists = np.linalg.norm(vecs, axis=1)
@@ -213,6 +239,16 @@ class VoxelWorld:
         # itself (signed distance 0). The signed distance of a sample at
         # offset o from the endpoint is -o, normalised by tsdf_trunc.
         step_tsdf = 0.8 * self.voxel_size
+        # Round 2: count the offsets arithmetically and cap the count
+        # and the rays x offsets product BEFORE allocating any array.
+        # Before this fix, a tiny voxel_size made arange allocate the
+        # full uncapped array first (about 500 GB for voxel_size 1e-9
+        # on a 50 m ray in the auditor's example).
+        n_offs = _arange_count(-self.tsdf_trunc, self.tsdf_trunc, step_tsdf) + 1
+        if n_offs > MAX_TSDF_OFFSETS:
+            raise ValueError(f"TSDF offset count {n_offs} exceeds cap {MAX_TSDF_OFFSETS}; voxel_size {self.voxel_size} is too small for tsdf_trunc {self.tsdf_trunc}")
+        if len(dists) * n_offs > MAX_TSDF_SAMPLES:
+            raise ValueError(f"rays x TSDF offsets product {len(dists) * n_offs} exceeds cap {MAX_TSDF_SAMPLES}")
         offs = np.append(np.arange(-self.tsdf_trunc, self.tsdf_trunc, step_tsdf), 0.0)
         t_all = dists[:, None] + offs[None, :]
         pts_all = cam_pos[None, None, :] + t_all[:, :, None] * dirs[:, None, :]
@@ -239,7 +275,13 @@ class VoxelWorld:
         if len(active_c) > 0:
             per_ray_unique = []
             for r in active_c:
-                pts = cam_pos[None, :] + np.arange(0.25, carve_ends[r], step)[:MAX_CARVE_STEPS_PER_RAY, None] * dirs[r][None, :]
+                # Round 2: count steps arithmetically, cap the count,
+                # then allocate only the capped range. The previous
+                # code allocated the full arange and sliced it after.
+                n_steps = min(_arange_count(0.25, float(carve_ends[r]), step), MAX_CARVE_STEPS_PER_RAY)
+                if n_steps <= 0:
+                    continue
+                pts = cam_pos[None, :] + (0.25 + step * np.arange(n_steps))[:, None] * dirs[r][None, :]
                 if len(pts) == 0:
                     continue
                 idx_r = self.world_to_idx(pts)
@@ -314,6 +356,8 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
     Audit L1: there is no minimum-range cutoff. A ray entering a box
     any positive distance away hits its entry face, and a ray starting
     inside a box hits its exit face (with the exit face's normal)."""
+    if len(boxes) > MAX_BOXES:
+        raise ValueError(f"box count {len(boxes)} exceeds cap {MAX_BOXES}")
     active = [b for b in boxes if day in b.present_days]
     dirs = np.asarray(dirs, dtype=np.float64)
     if dirs.ndim != 2 or dirs.shape[1] != 3:

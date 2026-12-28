@@ -334,3 +334,64 @@ def test_box_element_rejects_inverted_and_nonfinite():
         B("bad", (2.0, 0.0, 0.0), (1.0, 1.0, 1.0), (1,))
     with pytest.raises(ValueError):
         B("bad2", (0.0, 0.0, np.inf), (1.0, 1.0, 1.0), (1,))
+
+
+# --- External audit round 2 tests ---
+
+def test_tsdf_offsets_huge_allocation_regression():
+    # Regression for the round 2 residual: voxel_size 1e-9 with the
+    # default truncation distance would, before this fix, allocate an
+    # offsets array of about 750 million entries in the TSDF path and
+    # a carve array of tens of billions of steps (the auditor's
+    # example totals about 500 GB). Now the offset count is computed
+    # arithmetically and capped before any allocation, so the call
+    # raises immediately.
+    from exp_persistent_world import VoxelWorld
+    w = VoxelWorld(origin=np.zeros(3), dims=(10, 10, 10), voxel_size=1e-9)
+    cam = np.array([0.0, 1.5, 1.5])
+    hits = np.array([[2.0, 1.5, 1.5]])
+    normals = np.array([[-1.0, 0.0, 0.0]])
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, buffered=False)
+
+def test_carve_steps_capped_without_huge_allocation():
+    # A 50 m ray at a small (but TSDF-valid) voxel size must complete
+    # by truncating carving at the step cap, not by allocating the
+    # full step array first.
+    from exp_persistent_world import VoxelWorld, MAX_CARVE_STEPS_PER_RAY
+    w = VoxelWorld(origin=np.zeros(3), dims=(100, 10, 10), voxel_size=0.01, tsdf_trunc=0.05)
+    cam = np.array([0.0, 0.05, 0.05])
+    hits = np.array([[40.0, 0.05, 0.05]])
+    normals = np.array([[-1.0, 0.0, 0.0]])
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    assert int((w.occ_neg > 0).sum()) <= MAX_CARVE_STEPS_PER_RAY
+    assert int((w.occ_neg > 0).sum()) > 0
+
+def test_world_to_idx_large_coordinates_no_overflow():
+    import warnings
+    w = new_world()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        idx = w.world_to_idx(np.array([[1e12, -1e12, 0.05]]))
+    assert idx.dtype == np.int32
+    assert int(idx[0, 0]) == np.iinfo(np.int32).max
+    assert int(idx[0, 1]) == np.iinfo(np.int32).min
+
+def test_integrate_rays_validates_pose_grazing_depth():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, pose_sigma=float("nan"))
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, pose_sigma=-1.0)
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, grazing_deg=120.0)
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, depth_sigmas=np.array([-0.5]))
+    with pytest.raises(ValueError):
+        w.integrate_rays(cam, hits, normals, depth_sigmas=np.array([float("inf")]))
+
+def test_ray_box_intersect_rejects_too_many_boxes():
+    from exp_persistent_world import MAX_BOXES
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    with pytest.raises(ValueError):
+        ray_box_intersect(np.array([0.0, 1.5, 1.0]), np.array([[1.0, 0.0, 0.0]]), [box] * (MAX_BOXES + 1), 1)
