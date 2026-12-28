@@ -30,7 +30,10 @@ def _arange_count(start, stop, step):
     # Round 3: an extreme ratio overflows float or int conversion.
     # Report it as ValueError, consistent with the other validation,
     # never as OverflowError.
-    ratio = (stop - start) / step
+    # errstate: numpy-scalar inputs would otherwise emit an overflow
+    # RuntimeWarning on the way to the ValueError below.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        ratio = (stop - start) / step
     if not np.isfinite(ratio) or ratio > 9.0e18:
         raise ValueError(f"arange count for ({start}, {stop}, {step}) exceeds the representable range")
     return int(np.ceil(ratio))
@@ -44,7 +47,8 @@ def _count_capped(start, stop, step, cap):
         raise ValueError("step must be > 0")
     if stop <= start:
         return 0
-    ratio = (stop - start) / step
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        ratio = (stop - start) / step
     if not np.isfinite(ratio) or ratio > cap:
         return int(cap)
     return min(int(np.ceil(ratio)), int(cap))
@@ -101,6 +105,7 @@ class VoxelWorld:
         self.gen_initial_voxels: int = 0
         self.last_carve_rows: int = 0
         self.last_carve_truncated: bool = False
+        self.last_integrate_status: str = "not_called"
 
     def world_to_idx(self, pts: np.ndarray) -> np.ndarray:
         # Round 2: compute in float, then clip to the int32 range before
@@ -109,7 +114,16 @@ class VoxelWorld:
         # and negative infinity saturate per axis to the corresponding
         # extreme; NaN is handled separately below.
         pts_arr = np.asarray(pts, dtype=np.float64)
-        raw = np.floor((pts_arr - self.origin) / self.voxel_size)
+        # Round 5: shape is validated, so a single 1-D point is a
+        # defined ValueError, not an AxisError from the axis
+        # reductions below.
+        if pts_arr.ndim != 2 or pts_arr.shape[1] != 3:
+            raise ValueError(f"pts must have shape (N, 3), got {pts_arr.shape}")
+        # errstate: extreme coordinates overflow the division to
+        # infinity, which the saturation below then handles; the
+        # overflow RuntimeWarning is not part of the behaviour.
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            raw = np.floor((pts_arr - self.origin) / self.voxel_size)
         lo, hi = np.iinfo(np.int32).min, np.iinfo(np.int32).max
         raw = np.nan_to_num(raw, nan=0.0, posinf=float(hi), neginf=float(lo))
         idx = np.clip(raw, lo, hi).astype(np.int32)
@@ -231,16 +245,37 @@ class VoxelWorld:
         grazing_deg: float = 65.0,
         depth_sigmas: np.ndarray = None,
     ):
-        # Finding 5: early return on empty input
-        if hit_pts is None or len(hit_pts) == 0:
+        # Round 5: the recorded state describes the most recent call
+        # on every exit path. It is reset here, at entry, before any
+        # return or raise, so an early-return or raising call never
+        # leaves the previous call's carve state behind.
+        self.last_carve_rows = 0
+        self.last_carve_truncated = False
+        self.last_integrate_status = "started"
+        # Finding 5: early return on empty input. Round 5: the skip
+        # is recorded in last_integrate_status, not silent.
+        if hit_pts is None:
+            self.last_integrate_status = "empty_input"
+            return
+        try:
+            n_hit = len(hit_pts)
+        except TypeError:
+            raise ValueError("hit_pts must be a sized sequence of (3,) points, not a scalar or generator")
+        if n_hit == 0:
+            self.last_integrate_status = "empty_input"
             return
         # Round 3: the ray count cap is checked on the raw input
         # length BEFORE any array conversion, so an oversized input
         # is rejected without allocating its converted form first.
-        if len(hit_pts) > MAX_RAYS_PER_CALL:
-            raise ValueError(f"ray count {len(hit_pts)} exceeds cap {MAX_RAYS_PER_CALL}")
-        if hit_normals is not None and len(hit_normals) != len(hit_pts):
-            raise ValueError("hit_pts and hit_normals must have the same length")
+        if n_hit > MAX_RAYS_PER_CALL:
+            raise ValueError(f"ray count {n_hit} exceeds cap {MAX_RAYS_PER_CALL}")
+        if hit_normals is not None:
+            try:
+                n_norm = len(hit_normals)
+            except TypeError:
+                raise ValueError("hit_normals must be a sized sequence of (3,) normals, not a scalar or generator")
+            if n_norm != n_hit:
+                raise ValueError("hit_pts and hit_normals must have the same length")
         # Caps and finite filter (external audit MEDIUM and LOW):
         # reject a non-finite camera, drop rays with non-finite hits or
         # normals, and bound ray count and range before any work.
@@ -259,13 +294,22 @@ class VoxelWorld:
             raise ValueError(f"ray count {len(hit_pts)} exceeds cap {MAX_RAYS_PER_CALL}")
         finite = _finite_rows(hit_pts) & _finite_rows(hit_normals)
         if not np.any(finite):
+            # Round 5: an all-nonfinite call is a recorded skip,
+            # not a silent one.
+            self.last_integrate_status = "no_finite_rays"
             return
         hit_pts, hit_normals = hit_pts[finite], hit_normals[finite]
         if depth_sigmas is not None:
             # Round 4: the length check runs on the raw input BEFORE
-            # conversion, as with the ray count caps.
-            if len(depth_sigmas) != len(finite):
-                raise ValueError(f"depth_sigmas length {len(depth_sigmas)} does not match ray count {len(finite)}")
+            # conversion, as with the ray count caps. Round 5: a
+            # scalar or generator has no length; that is a defined
+            # ValueError here, not a TypeError.
+            try:
+                n_sig = len(depth_sigmas)
+            except TypeError:
+                raise ValueError("depth_sigmas must be a sized sequence with one value per ray, not a scalar or generator")
+            if n_sig != len(finite):
+                raise ValueError(f"depth_sigmas length {n_sig} does not match ray count {len(finite)}")
             depth_sigmas = np.asarray(depth_sigmas, dtype=np.float64)
             if depth_sigmas.shape != finite.shape or not np.isfinite(depth_sigmas).all():
                 raise ValueError("depth_sigmas must be finite with one value per ray")
@@ -279,6 +323,7 @@ class VoxelWorld:
         # endpoint included.
         valid = (dists > 0.25) & (dists <= MAX_RAY_RANGE_M) & np.isfinite(dists)
         if not np.any(valid):
+            self.last_integrate_status = "no_valid_rays"
             return
         vecs, dists, hit_pts, hit_normals = (
             vecs[valid], dists[valid], hit_pts[valid], hit_normals[valid]
@@ -341,8 +386,7 @@ class VoxelWorld:
         # binds. Truncation is not silent: last_carve_truncated is set
         # and a UserWarning is issued.
         carve_budget = MAX_CARVE_ROWS_TOTAL
-        self.last_carve_rows = 0
-        self.last_carve_truncated = False
+        carve_warned = False
         carve_mask = non_grazing if buffered else np.ones(len(dists), dtype=bool)
         carve_ends = dists - margins
         active_c = np.where(carve_mask & (carve_ends > 0.25))[0]
@@ -361,12 +405,16 @@ class VoxelWorld:
                     continue
                 if carve_budget <= 0:
                     self.last_carve_truncated = True
-                    warnings.warn("carve truncated: aggregate row budget MAX_CARVE_ROWS_TOTAL exhausted; remaining rays in this call are not carved (rays are processed in input order)", UserWarning, stacklevel=2)
+                    if not carve_warned:
+                        warnings.warn("carve truncated: aggregate row budget MAX_CARVE_ROWS_TOTAL exhausted; remaining rays in this call are not carved (rays are processed in input order)", UserWarning, stacklevel=2)
+                        carve_warned = True
                     break
                 n_steps = min(full_steps, carve_budget)
                 if n_steps < full_steps:
                     self.last_carve_truncated = True
-                    warnings.warn("carve truncated: aggregate row budget MAX_CARVE_ROWS_TOTAL reached; this ray is carved only up to the remaining budget and later rays are not carved (rays are processed in input order)", UserWarning, stacklevel=2)
+                    if not carve_warned:
+                        warnings.warn("carve truncated: aggregate row budget MAX_CARVE_ROWS_TOTAL reached; this ray is carved only up to the remaining budget and later rays are not carved (rays are processed in input order)", UserWarning, stacklevel=2)
+                        carve_warned = True
                 carve_budget -= n_steps
                 self.last_carve_rows += n_steps
                 pts = cam_pos[None, :] + (0.25 + step * np.arange(n_steps))[:, None] * dirs[r][None, :]
@@ -394,6 +442,7 @@ class VoxelWorld:
                         self.log_odds_cap, self.occ_neg[ix, iy, iz] + np.minimum(counts, 2.0)
                     )
 
+        self.last_integrate_status = "completed"
         # --- B. Endpoint measured evidence + TSDF update ---
         hit_idx = self.world_to_idx(hit_pts)
         m_h = self.in_bounds(hit_idx)
@@ -448,12 +497,16 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
     # on the raw input lengths BEFORE any array conversion, so an
     # oversized input is rejected without allocating its converted
     # form, and the intersection loops' total work is bounded.
-    if len(boxes) > MAX_BOXES:
-        raise ValueError(f"box count {len(boxes)} exceeds cap {MAX_BOXES}")
-    if len(dirs) > MAX_RAYS_PER_CALL:
-        raise ValueError(f"ray count {len(dirs)} exceeds cap {MAX_RAYS_PER_CALL}")
-    if len(dirs) * len(boxes) > MAX_RAY_BOX_PAIRS:
-        raise ValueError(f"rays x boxes product {len(dirs) * len(boxes)} exceeds cap {MAX_RAY_BOX_PAIRS}")
+    try:
+        n_boxes, n_dirs = len(boxes), len(dirs)
+    except TypeError:
+        raise ValueError("boxes and dirs must be sized sequences, not scalars or generators")
+    if n_boxes > MAX_BOXES:
+        raise ValueError(f"box count {n_boxes} exceeds cap {MAX_BOXES}")
+    if n_dirs > MAX_RAYS_PER_CALL:
+        raise ValueError(f"ray count {n_dirs} exceeds cap {MAX_RAYS_PER_CALL}")
+    if n_dirs * n_boxes > MAX_RAY_BOX_PAIRS:
+        raise ValueError(f"rays x boxes product {n_dirs * n_boxes} exceeds cap {MAX_RAY_BOX_PAIRS}")
     active = [b for b in boxes if day in b.present_days]
     dirs = np.asarray(dirs, dtype=np.float64)
     if dirs.ndim != 2 or dirs.shape[1] != 3:
