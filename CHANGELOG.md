@@ -8,6 +8,12 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- Fixed the pin parser in the waiver test truncating epoch versions, missing the arbitrary-equality `===` operator and spaced extras spellings, and matching pins inside comments; the waiver tie is now checked in both directions (the pins named in the waiver must be exactly the pins present in the pin files).
+- Fixed the remaining audit L2 priors in `integrate_rays` and `VoxelWorld`: non-numeric and boolean scalars raise ValueError, boolean/infinite/complex grid dimensions raise ValueError, complex inputs raise ValueError instead of warning and discarding the imaginary part, and hit normals must be unit length. Added the missing `integrate_rays` docstring.
+- Fixed `hit_pts=None` skipping `depth_sigmas` validation, fixed the ray-vector subtraction overflowing with a warning on extreme finite hits, and fixed the integrate status staying at `started` on BaseException paths such as KeyboardInterrupt: it now records `error` there too.
+
+### Fixed
+
 - Fixed `last_integrate_status` on raising paths: it now records `error` when a call raises, instead of staying at `started`, and `completed` is recorded only at the actual end of a call, after the endpoint section has run.
 - Fixed the empty and all-nonfinite skip paths skipping validation: camera position, `pose_sigma`, and `grazing_deg` are validated before any skip, and `depth_sigmas` is validated against the raw ray count before the all-nonfinite skip.
 - Fixed an overflow warning from the distance norm on extreme finite hits; the norm now runs under errstate and the resulting infinite distance is excluded by the existing validity filter.
