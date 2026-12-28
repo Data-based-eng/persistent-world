@@ -406,6 +406,15 @@ def test_world_to_idx_nan_maps_to_sentinel_not_zero():
     assert idx[0].tolist() == [NAN_IDX_SENTINEL] * 3
     assert not bool(w.in_bounds(idx[:1])[0])
     assert bool(w.in_bounds(idx[1:])[0])
+    # Round 4: the sentinel mask is NaN only. Positive and negative
+    # infinity saturate per axis and keep their other axes: a
+    # negative-infinity row is [int32 min, 15, 15] here, not the
+    # sentinel on every axis, and a positive-infinity row saturates
+    # to int32 max on that axis. Both remain out of bounds.
+    idx_inf = w.world_to_idx(np.array([[float("-inf"), 1.5, 1.5], [float("inf"), 1.5, 1.5]]))
+    assert idx_inf[0].tolist() == [np.iinfo(np.int32).min, 15, 15]
+    assert idx_inf[1].tolist() == [np.iinfo(np.int32).max, 15, 15]
+    assert not bool(w.in_bounds(idx_inf).any())
 
 def test_arange_count_extreme_ratio_is_value_error_not_overflow():
     from exp_persistent_world import _arange_count
@@ -421,21 +430,30 @@ def test_arange_count_extreme_ratio_is_value_error_not_overflow():
         w.integrate_rays(np.array([0.0, 1.5, 1.5]), np.array([[2.0, 1.5, 1.5]]),
                          np.array([[-1.0, 0.0, 0.0]]), buffered=False)
 
-def test_aggregate_carve_cap_bounds_total_rows():
-    # 3000 long rays, each individually under the per-ray step cap,
-    # would total about 6 million carve rows uncapped. With the
-    # aggregate cap the call completes and the number of distinct
-    # carved voxels (hence rows processed into the grid) stays
-    # within the aggregate budget; the call must not allocate the
-    # uncapped total.
-    from exp_persistent_world import VoxelWorld, MAX_CARVE_ROWS_TOTAL
-    w = VoxelWorld(origin=np.zeros(3), dims=(1000, 10, 10), voxel_size=0.01, tsdf_trunc=0.05)
+def test_aggregate_carve_cap_bounds_total_rows(monkeypatch):
+    # Round 4 strengthening: this test can fail on rows. The budget
+    # is patched down to 1500 rows. Two distinct long rays need
+    # about 1043 rows each, so the first ray is carved in full, the
+    # second only up to the remaining 457 rows (about 3.9 m), and
+    # last_carve_rows reports exactly the budget. Without the
+    # aggregate cap the second ray would be carved to its end and
+    # last_carve_rows would exceed the budget.
+    import exp_persistent_world as mod
+    from exp_persistent_world import VoxelWorld
+    monkeypatch.setattr(mod, "MAX_CARVE_ROWS_TOTAL", 1500)
+    w = VoxelWorld(origin=np.zeros(3), dims=(1000, 40, 40), voxel_size=0.01, tsdf_trunc=0.05)
     cam = np.array([0.0, 0.05, 0.05])
-    hits = np.tile(np.array([[9.0, 0.05, 0.05]]), (3000, 1))
-    normals = np.tile(np.array([[-1.0, 0.0, 0.0]]), (3000, 1))
-    w.integrate_rays(cam, hits, normals, buffered=False)
-    assert int((w.occ_neg > 0).sum()) <= MAX_CARVE_ROWS_TOTAL
-    assert int((w.occ_neg > 0).sum()) > 0
+    hits = np.array([[9.0, 0.05, 0.05], [9.0, 0.25, 0.05]])
+    normals = np.array([[-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
+    with pytest.warns(UserWarning, match="carve truncated"):
+        w.integrate_rays(cam, hits, normals, buffered=False)
+    assert w.last_carve_truncated is True
+    assert w.last_carve_rows == 1500
+    # first ray carved to its far end; second ray carved near the
+    # camera but NOT at its far end (voxel x index 800)
+    assert w.occ_neg[800, 5, 5] > 0
+    assert w.occ_neg[200, 9, 5] > 0
+    assert w.occ_neg[800, 25, 5] == 0
 
 def test_ray_box_pairs_cap_and_pre_conversion_count_cap():
     from exp_persistent_world import MAX_BOXES, MAX_RAYS_PER_CALL
@@ -475,3 +493,23 @@ def test_requirements_hash_waiver_recorded():
         waiver = pathlib.Path("docs/REQUIREMENTS_HASH_WAIVER.md")
     text = waiver.read_text()
     assert "waived" in text and "numpy==2.5.5" in text
+    # round 4: the waiver scope names the pyproject pins as well
+    assert "pytest==9.2.0" in text
+    assert "setuptools==80.9.0" in text and "wheel==0.45.1" in text
+
+
+# --- External audit round 4 tests ---
+
+def test_depth_sigmas_length_checked_before_conversion():
+    # Two non-numeric objects as depth_sigmas for a one-ray call:
+    # conversion would fail with a non-ValueError, but the length
+    # check runs first on the raw input and raises ValueError.
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    with pytest.raises(ValueError, match="depth_sigmas length"):
+        w.integrate_rays(cam, hits, normals, depth_sigmas=[object(), object()])
+
+def test_carve_no_truncation_records_clean_state():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    assert w.last_carve_truncated is False
+    assert 0 < w.last_carve_rows <= 2000
