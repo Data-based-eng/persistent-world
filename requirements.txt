@@ -1,1 +1,3 @@
+# Runtime dependency, pinned by exact version.
+# Hash pinning is waived: see docs/REQUIREMENTS_HASH_WAIVER.md.
 numpy==2.5.5

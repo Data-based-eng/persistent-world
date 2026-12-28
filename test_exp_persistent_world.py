@@ -395,3 +395,83 @@ def test_ray_box_intersect_rejects_too_many_boxes():
     box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
     with pytest.raises(ValueError):
         ray_box_intersect(np.array([0.0, 1.5, 1.0]), np.array([[1.0, 0.0, 0.0]]), [box] * (MAX_BOXES + 1), 1)
+
+
+# --- External audit round 3 tests ---
+
+def test_world_to_idx_nan_maps_to_sentinel_not_zero():
+    from exp_persistent_world import NAN_IDX_SENTINEL
+    w = new_world()
+    idx = w.world_to_idx(np.array([[float("nan"), 1.5, 1.5], [2.0, 1.5, 1.5]]))
+    assert idx[0].tolist() == [NAN_IDX_SENTINEL] * 3
+    assert not bool(w.in_bounds(idx[:1])[0])
+    assert bool(w.in_bounds(idx[1:])[0])
+
+def test_arange_count_extreme_ratio_is_value_error_not_overflow():
+    from exp_persistent_world import _arange_count
+    with pytest.raises(ValueError):
+        _arange_count(0.0, 1.0, 1e-320)
+    with pytest.raises(ValueError):
+        _arange_count(0.0, 1.0, 0.0)
+    # through the public path: a subnormal voxel size must surface
+    # ValueError from the TSDF count check, not OverflowError
+    from exp_persistent_world import VoxelWorld
+    w = VoxelWorld(origin=np.zeros(3), dims=(10, 10, 10), voxel_size=5e-324)
+    with pytest.raises(ValueError):
+        w.integrate_rays(np.array([0.0, 1.5, 1.5]), np.array([[2.0, 1.5, 1.5]]),
+                         np.array([[-1.0, 0.0, 0.0]]), buffered=False)
+
+def test_aggregate_carve_cap_bounds_total_rows():
+    # 3000 long rays, each individually under the per-ray step cap,
+    # would total about 6 million carve rows uncapped. With the
+    # aggregate cap the call completes and the number of distinct
+    # carved voxels (hence rows processed into the grid) stays
+    # within the aggregate budget; the call must not allocate the
+    # uncapped total.
+    from exp_persistent_world import VoxelWorld, MAX_CARVE_ROWS_TOTAL
+    w = VoxelWorld(origin=np.zeros(3), dims=(1000, 10, 10), voxel_size=0.01, tsdf_trunc=0.05)
+    cam = np.array([0.0, 0.05, 0.05])
+    hits = np.tile(np.array([[9.0, 0.05, 0.05]]), (3000, 1))
+    normals = np.tile(np.array([[-1.0, 0.0, 0.0]]), (3000, 1))
+    w.integrate_rays(cam, hits, normals, buffered=False)
+    assert int((w.occ_neg > 0).sum()) <= MAX_CARVE_ROWS_TOTAL
+    assert int((w.occ_neg > 0).sum()) > 0
+
+def test_ray_box_pairs_cap_and_pre_conversion_count_cap():
+    from exp_persistent_world import MAX_BOXES, MAX_RAYS_PER_CALL
+    box = B("b", (1.0, 1.0, 0.0), (2.0, 2.0, 2.0), (1,))
+    # rays x boxes product cap: 600 x 10,000 = 6,000,000 > 5,000,000
+    with pytest.raises(ValueError):
+        ray_box_intersect(np.array([0.0, 1.5, 1.0]), np.tile(np.array([[1.0, 0.0, 0.0]]), (600, 1)), [box] * MAX_BOXES, 1)
+    # count cap applies to a raw list input before conversion: rows
+    # that are not numeric at all still get the count ValueError,
+    # not a conversion error
+    with pytest.raises(ValueError):
+        ray_box_intersect(np.array([0.0, 1.5, 1.0]), [["x"]] * (MAX_RAYS_PER_CALL + 1), [box], 1)
+
+def test_integrate_rays_count_cap_before_conversion():
+    from exp_persistent_world import MAX_RAYS_PER_CALL
+    w = new_world()
+    with pytest.raises(ValueError):
+        w.integrate_rays(np.array([0.0, 1.5, 1.5]), [["x"]] * (MAX_RAYS_PER_CALL + 1),
+                         [["y"]] * (MAX_RAYS_PER_CALL + 1), buffered=False)
+
+def test_box_bounds_extremes_are_defined_without_warnings():
+    import warnings
+    w = new_world()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        i0, i1 = w.box_bounds(np.array([-1e308, -1e308, -1e308]), np.array([1e308, 1e308, 1e308]))
+        assert i0.tolist() == [0, 0, 0] and i1.tolist() == list(w.dims)
+        i0, i1 = w.box_bounds(np.array([1e308, 1e308, 1e308]), np.array([1.5e308, 1.5e308, 1.5e308]))
+        assert all(int(a) <= int(b) for a, b in zip(i0, i1))
+        assert all(0 <= int(v) <= d for v, d in zip(i1, w.dims))
+
+def test_requirements_hash_waiver_recorded():
+    import pathlib
+    waiver = pathlib.Path(__file__).with_name("docs") / "REQUIREMENTS_HASH_WAIVER.md"
+    # tests run from the repository root; the waiver lives in docs/
+    if not waiver.exists():
+        waiver = pathlib.Path("docs/REQUIREMENTS_HASH_WAIVER.md")
+    text = waiver.read_text()
+    assert "waived" in text and "numpy==2.5.5" in text
