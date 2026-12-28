@@ -6,3 +6,18 @@ __pycache__/
 .pytest_cache/
 dist-merge/
 *.egg-info/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*secret*
+*credential*
+id_rsa*
+id_ed25519*
+.aws/
+.gnupg/
+.netrc

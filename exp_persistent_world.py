@@ -2,6 +2,19 @@ import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple
 
+# Resource caps (external audit MEDIUM): bounds on allocation and work
+# per call, in place before any live depth feed is wired in.
+MAX_VOXELS = 10_000_000          # 6 float32 arrays -> about 240 MB at the cap
+MAX_DIM_PER_AXIS = 1024
+MAX_RAYS_PER_CALL = 100_000
+MAX_SAMPLE_DIRECTIONS = 100_000
+MAX_RAY_RANGE_M = 50.0           # maximum range considered for any ray
+MAX_CARVE_STEPS_PER_RAY = 2000
+
+
+def _finite_rows(arr):
+    return np.isfinite(arr).all(axis=1)
+
 
 @dataclass
 class VoxelWorld:
@@ -14,6 +27,30 @@ class VoxelWorld:
     tsdf_trunc: float = 0.30       # Truncation distance in metres for TSDF fusion; tsdf values are stored normalised by it in [-1, 1]
 
     def __post_init__(self):
+        # Shape and configuration validation (external audit LOW).
+        origin = np.asarray(self.origin, dtype=np.float64)
+        if origin.shape != (3,) or not np.isfinite(origin).all():
+            raise ValueError("origin must be a finite array of shape (3,)")
+        self.origin = origin
+        if len(self.dims) != 3:
+            raise ValueError("dims must have exactly 3 entries")
+        dims = []
+        for d in self.dims:
+            if int(d) != d or int(d) <= 0:
+                raise ValueError(f"dims entries must be positive integers, got {self.dims}")
+            if int(d) > MAX_DIM_PER_AXIS:
+                raise ValueError(f"dims entry {d} exceeds per-axis cap {MAX_DIM_PER_AXIS}")
+            dims.append(int(d))
+        self.dims = tuple(dims)
+        total = int(np.prod(self.dims))
+        if total > MAX_VOXELS:
+            raise ValueError(f"voxel grid of {total} voxels exceeds cap {MAX_VOXELS}")
+        for name, value in (("voxel_size", self.voxel_size), ("max_weight", self.max_weight),
+                            ("log_odds_cap", self.log_odds_cap), ("tsdf_trunc", self.tsdf_trunc)):
+            if not np.isfinite(value) or float(value) <= 0:
+                raise ValueError(f"{name} must be finite and > 0, got {value}")
+        if not np.isfinite(self.gen_weight_cap) or not (0.0 < float(self.gen_weight_cap) < 1.0):
+            raise ValueError(f"gen_weight_cap must be finite and in (0, 1), got {self.gen_weight_cap}")
         self.tsdf = np.ones(self.dims, dtype=np.float32)
         self.tsdf_weight = np.zeros(self.dims, dtype=np.float32)
         self.weight = np.zeros(self.dims, dtype=np.float32)
@@ -36,6 +73,8 @@ class VoxelWorld:
         """
         bmin = np.asarray(bmin, dtype=np.float64)
         bmax = np.asarray(bmax, dtype=np.float64)
+        if bmin.shape != (3,) or bmax.shape != (3,) or not np.isfinite(bmin).all() or not np.isfinite(bmax).all():
+            raise ValueError("box bounds must be finite arrays of shape (3,)")
         if np.any(bmax < bmin):
             raise ValueError(f"inverted box: bmin {bmin} above bmax {bmax}")
         i0 = np.floor((bmin - self.origin) / self.voxel_size + 1e-9).astype(np.int64)
@@ -122,12 +161,33 @@ class VoxelWorld:
         # Finding 5: early return on empty input
         if hit_pts is None or len(hit_pts) == 0:
             return
+        # Caps and finite filter (external audit MEDIUM and LOW):
+        # reject a non-finite camera, drop rays with non-finite hits or
+        # normals, and bound ray count and range before any work.
+        cam_pos = np.asarray(cam_pos, dtype=np.float64)
+        if cam_pos.shape != (3,) or not np.isfinite(cam_pos).all():
+            raise ValueError("cam_pos must be a finite array of shape (3,)")
+        hit_pts = np.asarray(hit_pts, dtype=np.float64)
+        hit_normals = np.asarray(hit_normals, dtype=np.float64)
+        if hit_pts.ndim != 2 or hit_pts.shape[1] != 3 or hit_normals.shape != hit_pts.shape:
+            raise ValueError("hit_pts and hit_normals must both have shape (N, 3)")
+        if len(hit_pts) > MAX_RAYS_PER_CALL:
+            raise ValueError(f"ray count {len(hit_pts)} exceeds cap {MAX_RAYS_PER_CALL}")
+        finite = _finite_rows(hit_pts) & _finite_rows(hit_normals)
+        if not np.any(finite):
+            return
+        hit_pts, hit_normals = hit_pts[finite], hit_normals[finite]
+        if depth_sigmas is not None:
+            depth_sigmas = np.asarray(depth_sigmas, dtype=np.float64)
+            if depth_sigmas.shape != finite.shape or not np.isfinite(depth_sigmas).all():
+                raise ValueError("depth_sigmas must be finite with one value per ray")
+            depth_sigmas = depth_sigmas[finite]
         vecs = hit_pts - cam_pos[None, :]
         dists = np.linalg.norm(vecs, axis=1)
         # Known prototype limitation (audit L5, stated in RESULTS.md):
         # hits within 0.25 m of the camera are discarded entirely,
         # endpoint included.
-        valid = dists > 0.25
+        valid = (dists > 0.25) & (dists <= MAX_RAY_RANGE_M) & np.isfinite(dists)
         if not np.any(valid):
             return
         vecs, dists, hit_pts, hit_normals = (
@@ -179,7 +239,7 @@ class VoxelWorld:
         if len(active_c) > 0:
             per_ray_unique = []
             for r in active_c:
-                pts = cam_pos[None, :] + np.arange(0.25, carve_ends[r], step)[:, None] * dirs[r][None, :]
+                pts = cam_pos[None, :] + np.arange(0.25, carve_ends[r], step)[:MAX_CARVE_STEPS_PER_RAY, None] * dirs[r][None, :]
                 if len(pts) == 0:
                     continue
                 idx_r = self.world_to_idx(pts)
@@ -235,6 +295,17 @@ class BoxElement:
     bmax: np.ndarray
     present_days: Tuple[int, ...]
 
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("BoxElement name must be a non-empty string")
+        bmin = np.asarray(self.bmin, dtype=np.float64)
+        bmax = np.asarray(self.bmax, dtype=np.float64)
+        if bmin.shape != (3,) or bmax.shape != (3,) or not np.isfinite(bmin).all() or not np.isfinite(bmax).all():
+            raise ValueError("BoxElement bounds must be finite arrays of shape (3,)")
+        if np.any(bmax < bmin):
+            raise ValueError(f"inverted BoxElement box: {self.name}")
+        self.bmin, self.bmax = bmin, bmax
+
 
 def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxElement], day: int):
     """Finding 3: normalized dirs, parallel axes handled with inf,
@@ -245,6 +316,17 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
     inside a box hits its exit face (with the exit face's normal)."""
     active = [b for b in boxes if day in b.present_days]
     dirs = np.asarray(dirs, dtype=np.float64)
+    if dirs.ndim != 2 or dirs.shape[1] != 3:
+        raise ValueError("dirs must have shape (N, 3)")
+    if len(dirs) > MAX_RAYS_PER_CALL:
+        raise ValueError(f"ray count {len(dirs)} exceeds cap {MAX_RAYS_PER_CALL}")
+    origin_arr = np.asarray(origin, dtype=np.float64)
+    if origin_arr.shape != (3,) or not np.isfinite(origin_arr).all():
+        raise ValueError("origin must be a finite array of shape (3,)")
+    finite = _finite_rows(dirs)
+    if not np.any(finite):
+        return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0,))
+    dirs = dirs[finite]
     norms = np.linalg.norm(dirs, axis=1, keepdims=True)
     norms = np.where(norms == 0, 1.0, norms)
     dirs = dirs / norms
@@ -294,6 +376,10 @@ def ray_box_intersect(origin: np.ndarray, dirs: np.ndarray, boxes: List[BoxEleme
 def sample_360_dirs(n_az=120, n_el=45) -> np.ndarray:
     """Finding 9: uniform solid-angle sampling (uniform in sin(el))
     within the elevation band, denser defaults."""
+    if int(n_az) != n_az or int(n_el) != n_el or int(n_az) <= 0 or int(n_el) <= 0:
+        raise ValueError("n_az and n_el must be positive integers")
+    if int(n_az) * int(n_el) > MAX_SAMPLE_DIRECTIONS:
+        raise ValueError(f"sample direction count {int(n_az) * int(n_el)} exceeds cap {MAX_SAMPLE_DIRECTIONS}")
     az = np.linspace(0, 2 * np.pi, n_az, endpoint=False)
     el_min, el_max = -np.deg2rad(70), np.deg2rad(65)
     sin_el = np.linspace(np.sin(el_min), np.sin(el_max), n_el)
@@ -431,6 +517,8 @@ def q1(n_trials=500):
     """Finding 2: Bessel correction (ddof=1) and many Monte Carlo trials.
     Skeleton number is a stated synthetic post-alignment residual model
     (5 cm/axis), not a fitted alignment."""
+    if int(n_trials) != n_trials or int(n_trials) <= 0 or int(n_trials) > 10000:
+        raise ValueError("n_trials must be a positive integer no greater than 10000")
     markers = np.array([[2, 2], [4, 6], [6, 2], [8, 6], [10, 2], [10, 6]], dtype=float)
     raw_sq, rep_sq_unbiased, skel_sq = [], [], []
     rng_master = np.random.default_rng(7)

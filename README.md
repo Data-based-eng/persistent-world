@@ -5,7 +5,7 @@ A minimal, runnable voxel prototype for multi-frame fusion into a persistent wor
 ## Prerequisites
 
 - Python 3.13 for the verified results recorded in `RESULTS.md`. The packaging metadata in `pyproject.toml` declares `>=3.10`.
-- NumPy 2.5.5 and pytest 9.2.0, pinned in `requirements.txt`.
+- NumPy 2.5.5, pinned in `requirements.txt`. pytest 9.2.0 is a development dependency, in the `dev` extra in `pyproject.toml`.
 
 ## Installation
 
@@ -25,6 +25,7 @@ Run the experiment:
 Run the test suite:
 
 ```bash
+./venv/bin/pip install -e ".[dev]"
 ./venv/bin/python -m pytest -v
 ```
 
@@ -52,4 +53,4 @@ Contributions MUST follow [the agent guidance](./AGENTS.md) and [the documentati
 
 ## License
 
-No LICENSE file is present in the repository.
+This project is licensed under the MIT + NO CLAUDE License (MITNC-1.0). See [the license](./LICENSE) for the full text.
