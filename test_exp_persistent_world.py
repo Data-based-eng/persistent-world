@@ -487,22 +487,42 @@ def test_box_bounds_extremes_are_defined_without_warnings():
         assert all(int(a) <= int(b) for a, b in zip(i0, i1))
         assert all(0 <= int(v) <= d for v, d in zip(i1, w.dims))
 
-_PIN_RE = re.compile(r"([A-Za-z0-9_.-]+)(?:\[[A-Za-z0-9_,.\[\]-]*\])?\s*==\s*([A-Za-z0-9_.+-]+)")
+_PIN_RE = re.compile(r"([A-Za-z0-9_.-]+)\s*(?:\[([A-Za-z0-9_,.\s-]+)\])?\s*===?\s*((?:\d+!)?[A-Za-z0-9_.+-]+)")
+
+def _strip_comment(line):
+    # Remove a trailing comment (# outside any quoted string), so a
+    # pin mentioned in a comment is not treated as a real pin.
+    in_single = in_double = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:i]
+    return line
 
 def _pins_from_text(text):
-    # Round 6: the parser accepts spaced spellings ("numpy == 2.5.5")
-    # and extras spellings ("pytest[dev] == 9.2.0") and normalizes
-    # both to the plain "name==version" form the waiver names.
-    import re as _re
+    # Round 7: accepts epoch versions ("pkg==1!2.0"), the arbitrary
+    # equality operator ("pkg===2.0"), and spaced extras spellings
+    # ("pytest [dev] == 9.2.0"); ignores pins inside comments.
+    # Normalizes every spelling to the plain "name==version" form.
     out = set()
-    for name, version in _PIN_RE.findall(text):
-        out.add(f"{name}=={version}")
+    for line in text.splitlines():
+        for name, _extras, version in _PIN_RE.findall(_strip_comment(line)):
+            out.add(f"{name}=={version}")
     return out
 
 def test_pin_parser_spaced_and_extras_spellings():
     assert _pins_from_text("numpy == 2.5.5") == {"numpy==2.5.5"}
     assert _pins_from_text("pytest[dev,test]==9.2.0") == {"pytest==9.2.0"}
+    assert _pins_from_text("pytest [dev, test] == 9.2.0") == {"pytest==9.2.0"}
     assert _pins_from_text('requires = ["setuptools==80.9.0", "wheel == 0.45.1"]') == {"setuptools==80.9.0", "wheel==0.45.1"}
+    # round 7: epoch versions are kept whole, === is an equality pin,
+    # and pins inside comments do not count
+    assert _pins_from_text("pkg==1!2.0") == {"pkg==1!2.0"}
+    assert _pins_from_text("pkg===2.0") == {"pkg==2.0"}
+    assert _pins_from_text("# numpy==1.0.0\nnumpy==2.5.5  # the real pin") == {"numpy==2.5.5"}
 
 def test_requirements_hash_waiver_recorded():
     # Round 5: the test is tied to the actual pin files. Every
@@ -523,6 +543,11 @@ def test_requirements_hash_waiver_recorded():
     assert pins, "expected at least one pin in the pin files"
     for pin in sorted(pins):
         assert pin in text, f"pin {pin} from the pin files is not named in the waiver"
+    # round 7: the tie runs in both directions. A pin named in the
+    # waiver that is not in the pin files (a stale waiver entry)
+    # fails the test as well; the two sets must be exactly equal.
+    waiver_pins = _pins_from_text(text)
+    assert waiver_pins == pins, f"waiver pins {sorted(waiver_pins)} do not match pin-file pins {sorted(pins)}"
 
 
 # --- External audit round 4 tests ---
@@ -654,3 +679,71 @@ def test_extreme_finite_hit_no_norm_warning():
         w.integrate_rays(cam, far, normals, buffered=False)
     # the infinite distance is excluded by the validity filter
     assert w.last_integrate_status == "no_valid_rays"
+
+
+# --- External audit round 7 tests ---
+
+def test_l2_scalar_and_dims_priors():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    # non-numeric scalar: ValueError, not TypeError
+    with pytest.raises(ValueError, match="pose_sigma"):
+        w.integrate_rays(cam, hits, normals, pose_sigma="high")
+    # a bool is not accepted as a number
+    with pytest.raises(ValueError, match="pose_sigma"):
+        w.integrate_rays(cam, hits, normals, pose_sigma=True)
+    with pytest.raises(ValueError, match="grazing_deg"):
+        w.integrate_rays(cam, hits, normals, grazing_deg=None)
+    # complex camera: ValueError, not a ComplexWarning cast
+    import warnings as _w
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        with pytest.raises(ValueError, match="cam_pos"):
+            w.integrate_rays(np.array([1.5 + 1j, 1.5, 1.5]), hits, normals)
+    # bool / infinite dims: ValueError, not a pass or OverflowError
+    from exp_persistent_world import VoxelWorld
+    with pytest.raises(ValueError, match="dims"):
+        VoxelWorld(origin=np.zeros(3), dims=(True, 30, 30), voxel_size=0.1)
+    with pytest.raises(ValueError, match="dims"):
+        VoxelWorld(origin=np.zeros(3), dims=(float("inf"), 30, 30), voxel_size=0.1)
+
+def test_l2_non_unit_normals_rejected():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    with pytest.raises(ValueError, match="unit length"):
+        w.integrate_rays(cam, hits, np.array([[0.0, 0.0, 0.0]]), buffered=False)
+    with pytest.raises(ValueError, match="unit length"):
+        w.integrate_rays(cam, hits, np.array([[-2.0, 0.0, 0.0]]), buffered=False)
+    assert w.last_integrate_status == "error"
+
+def test_none_hits_still_validates_depth():
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    with pytest.raises(ValueError, match="depth_sigmas"):
+        w.integrate_rays(cam, None, None, depth_sigmas=np.array([0.02]))
+    with pytest.raises(ValueError, match="depth_sigmas"):
+        w.integrate_rays(cam, None, None, depth_sigmas=0.02)
+    w.integrate_rays(cam, None, None)
+    assert w.last_integrate_status == "empty_input"
+
+def test_vecs_subtraction_overflow_no_warning():
+    import warnings as _w
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    cam_far = np.array([-1e308, 1.5, 1.5])
+    hit_far = np.array([[1e308, 1.5, 1.5]])
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        w.integrate_rays(cam_far, hit_far, normals, buffered=False)
+    assert w.last_integrate_status == "no_valid_rays"
+
+def test_baseexception_records_error_status(monkeypatch):
+    import exp_persistent_world as mod
+    w, cam, hits, normals = _one_ray_world((2.0, 1.5, 1.5))
+    def boom(*a, **k):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(mod.VoxelWorld, "_integrate_rays_impl", boom)
+    with pytest.raises(KeyboardInterrupt):
+        w.integrate_rays(cam, hits, normals)
+    assert w.last_integrate_status == "error"
+
+def test_integrate_rays_docstring_present():
+    from exp_persistent_world import VoxelWorld
+    doc = VoxelWorld.integrate_rays.__doc__
+    assert doc and "last_integrate_status" in doc and "unit" in doc
