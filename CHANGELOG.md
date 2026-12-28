@@ -8,6 +8,16 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Added
 
+- Added arithmetic count caps computed before allocation for truncated signed distance function offsets, the rays-by-offsets product, and per-ray carving steps, closing an allocation bypass in the round 1 caps.
+- Added a box count cap, and finite and range validation for pose sigma, grazing angle, and depth sigmas.
+- Added a build backend hash pinning waiver at `docs/BUILD_BACKEND_WAIVER.md`.
+
+### Fixed
+
+- Fixed `world_to_idx` so large coordinates saturate to the integer range instead of overflowing.
+
+### Added
+
 - Added resource caps for voxel grid size, rays per call, sample direction count, ray range, and carving steps per ray.
 - Added validation of shape and configuration values, and a finite-input filter for ray integration and ray-box intersection.
 - Added secret patterns to `.gitignore`.

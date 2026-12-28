@@ -1,4 +1,6 @@
 [build-system]
+# Build backend pinned by exact version; hash pinning is not supported
+# for build-system requires. See docs/BUILD_BACKEND_WAIVER.md.
 requires = ["setuptools==80.9.0", "wheel==0.45.1"]
 build-backend = "setuptools.build_meta"
 
