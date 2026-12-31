@@ -1,3 +1,5 @@
+![persistent-world banner](assets/readme-banner.svg)
+
 # persistent-world-prototype
 
 A minimal, runnable voxel prototype for multi-frame fusion into a persistent world. The prototype tests four claims about comparing 360-degree construction walks over time: cross-visit marker repeatability, protection of thin walls during free-space carving, deletion of generated geometry by measured rays, and presence classification for occluded elements.
