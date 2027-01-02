@@ -21,3 +21,5 @@ id_ed25519*
 .aws/
 .gnupg/
 .netrc
+physics-out/
+.venv-physics/
