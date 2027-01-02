@@ -23,6 +23,14 @@ dev = [
 test = [
     "pytest==9.2.0",
 ]
+physics = [
+    # Private distribution, not on PyPI: install from the GitHub commit.
+    # The Physika USD wheel is published for Python 3.10 to 3.13 only.
+    "physika-adapter @ git+ssh://git@github.com/coresapian/physika-adapter.git@2c1d068d5a1dc94db83ffdb769c6b218ee306c9b ; python_version >= '3.10' and python_version < '3.14'",
+]
+
+[project.scripts]
+persistent-world-physics = "physics_settle:main"
 
 [tool.setuptools]
-py-modules = ["exp_persistent_world"]
+py-modules = ["exp_persistent_world", "physics_settle"]

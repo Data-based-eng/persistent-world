@@ -74,6 +74,35 @@ This is a prototype (version 0.1.1), and `RESULTS.md` states its limits plainly:
 
 Contributions MUST follow [the agent guidance](./AGENTS.md) and [the documentation rules](./docs/DOCUMENTATION_RULES.md).
 
+## Physics settle bake (Physika)
+
+`physics_settle.py` checks that box-shaped world elements are physically
+plausible: each element gets a material preset (concrete, wood, brick,
+steel) from the shared `physika-adapter` package, is dropped a short
+distance onto a floor, and is baked with the Physika engine through headless
+Blender. The report in `settle_result.json` measures, per element, sideways
+displacement, drop, and height error against its resting height, and counts
+how many elements settle stably where the fused world placed them.
+
+Install the extra (Python 3.10 to 3.13; a Blender profile with the Physika
+extension installed is also required for the bake), then run:
+
+```bash
+./venv/bin/pip install -e ".[physics]"
+./venv/bin/python physics_settle.py -o physics-out --frames 48
+```
+
+Test (skips cleanly when the physics extra is not installed):
+
+```bash
+./venv/bin/python -m pytest test_physics_settle.py -v
+```
+
+Licence: the Physika engine and Python package are MIT or Apache-2.0 at
+your option, the Physika Blender add-on is GPL-3.0-or-later, and
+`physika-adapter` is MIT or Apache-2.0 at your option. This project remains
+under the licence below.
+
 ## License
 
 This project is licensed under the MIT + NO CLAUDE License (MITNC-1.0). See [the license](./LICENSE) for the full text.
